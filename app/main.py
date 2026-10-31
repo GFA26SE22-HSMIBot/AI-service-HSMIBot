@@ -1,0 +1,129 @@
+import asyncio
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+
+import numpy as np
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+
+from .config import Settings, get_settings
+from .engine import FaceEngine, cosine_similarity
+from .schemas import EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
+from .security import require_service_token
+
+logger = logging.getLogger(__name__)
+
+
+def build_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.engine = FaceEngine(settings)
+        try:
+            app.state.engine.load()
+            logger.info("face model loaded: %s", settings.face_model_version)
+        except Exception:
+            logger.exception("face model failed to load")
+        app.state.inference_semaphore = asyncio.Semaphore(settings.max_concurrent_inferences)
+        yield
+
+    app = FastAPI(title="HSMIBot Face AI", version="1.0.0", lifespan=lifespan)
+    app.state.settings = settings
+
+    @app.get("/health", tags=["system"])
+    def health() -> dict[str, str]:
+        return {"status": "UP", "service": settings.app_name}
+
+    @app.get("/ready", tags=["system"])
+    def ready() -> dict[str, str]:
+        engine = getattr(app.state, "engine", None)
+        if not engine or not engine.loaded:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="model is not ready")
+        return {"status": "READY", "modelVersion": settings.face_model_version}
+
+    @app.get("/internal/v1/models", tags=["system"], dependencies=[Depends(require_service_token)])
+    def models() -> dict[str, object]:
+        return {"models": [{"name": settings.model_name, "version": settings.face_model_version, "loaded": app.state.engine.loaded}]}
+
+    async def read_image(upload: UploadFile) -> bytes:
+        if upload.content_type not in {"image/jpeg", "image/png", "image/webp"}:
+            raise HTTPException(status_code=415, detail="only JPEG, PNG and WebP images are supported")
+        image = await upload.read(settings.max_image_bytes + 1)
+        if len(image) > settings.max_image_bytes:
+            raise HTTPException(status_code=413, detail="image exceeds configured size limit")
+        if not image:
+            raise HTTPException(status_code=400, detail="image is empty")
+        return image
+
+    def parse_metadata(raw: str) -> RecognitionMetadata:
+        try:
+            return RecognitionMetadata.model_validate_json(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="metadata must be valid JSON with requestId") from exc
+
+    async def extract(image: bytes):
+        if not app.state.engine.loaded:
+            raise HTTPException(status_code=503, detail="face model is not ready")
+        async with app.state.inference_semaphore:
+            return await asyncio.to_thread(app.state.engine.extract, image)
+
+    async def extract_with_timeout(image: bytes):
+        try:
+            return await asyncio.wait_for(extract(image), timeout=settings.request_timeout_seconds)
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="face inference timed out") from exc
+
+    @app.post("/internal/v1/recognitions", response_model=RecognitionResponse, tags=["recognition"], dependencies=[Depends(require_service_token)])
+    async def recognize(
+        image: UploadFile = File(...),
+        metadata: str = Form(..., description="JSON: requestId, modelVersion, templateSetVersion"),
+        templates: str = Form(..., description="JSON array of FaceTemplate objects"),
+    ) -> RecognitionResponse:
+        started = time.perf_counter()
+        request = parse_metadata(metadata)
+        try:
+            parsed_templates = [FaceTemplate.model_validate(item) for item in json.loads(templates)]
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="templates must be a valid JSON array") from exc
+        if len(parsed_templates) > settings.max_templates_per_request:
+            raise HTTPException(status_code=413, detail="too many templates")
+        active_templates = [item for item in parsed_templates if item.active]
+        data = await read_image(image)
+        try:
+            faces = await extract_with_timeout(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        elapsed = lambda: int((time.perf_counter() - started) * 1000)
+        if not faces:
+            return RecognitionResponse(requestId=request.requestId, status="COMPLETED", result="NO_FACE", modelVersion=settings.face_model_version, templateSetVersion=request.templateSetVersion, processingTimeMs=elapsed(), reason="no face passed detection and quality checks")
+        if len(faces) > 1:
+            return RecognitionResponse(requestId=request.requestId, status="COMPLETED", result="UNCERTAIN", modelVersion=settings.face_model_version, templateSetVersion=request.templateSetVersion, processingTimeMs=elapsed(), faceCount=len(faces), reason="multiple faces detected")
+        if not active_templates:
+            return RecognitionResponse(requestId=request.requestId, status="COMPLETED", result="UNKNOWN", modelVersion=settings.face_model_version, templateSetVersion=request.templateSetVersion, processingTimeMs=elapsed(), faceCount=1, reason="template set is empty")
+        face = faces[0]
+        candidates = [(cosine_similarity(face.embedding, np.asarray(item.embedding, dtype="float32")), item) for item in active_templates if len(item.embedding) == len(face.embedding)]
+        if not candidates:
+            raise HTTPException(status_code=422, detail="template embedding dimensions do not match model")
+        score, best = max(candidates, key=lambda item: item[0])
+        result = "MATCHED" if score >= settings.match_threshold else ("UNCERTAIN" if score >= settings.uncertain_threshold else "UNKNOWN")
+        return RecognitionResponse(requestId=request.requestId, status="COMPLETED", result=result, personId=best.personId if result == "MATCHED" else None, templateId=best.templateId if result == "MATCHED" else None, score=round(score, 6), modelVersion=settings.face_model_version, templateSetVersion=request.templateSetVersion, processingTimeMs=elapsed(), faceCount=1)
+
+    @app.post("/internal/v1/enrollments", response_model=EnrollmentResponse, tags=["enrollment"], dependencies=[Depends(require_service_token)])
+    async def enroll(image: UploadFile = File(...), metadata: str = Form(...)) -> EnrollmentResponse:
+        started = time.perf_counter()
+        request = parse_metadata(metadata)
+        data = await read_image(image)
+        try:
+            faces = await extract_with_timeout(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if len(faces) != 1:
+            raise HTTPException(status_code=422, detail="enrollment requires exactly one face")
+        return EnrollmentResponse(requestId=request.requestId, status="COMPLETED", modelVersion=settings.face_model_version, embedding=faces[0].embedding.astype(float).tolist(), faceCount=1, processingTimeMs=int((time.perf_counter() - started) * 1000))
+
+    return app
+
+
+app = build_app()
