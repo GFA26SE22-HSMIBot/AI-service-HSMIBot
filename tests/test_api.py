@@ -51,3 +51,37 @@ def test_requires_internal_token():
     with TestClient(app) as client:
         response = client.get("/internal/v1/models")
     assert response.status_code == 401
+
+
+def test_detection_returns_boxes_and_scores():
+    settings = Settings(service_token="test-token")
+    app = build_app(settings)
+    with TestClient(app) as client:
+        app.state.engine = FakeEngine()
+        response = client.post(
+            "/internal/v1/detections",
+            headers={"Authorization": "Bearer test-token"},
+            files={"image": ("face.jpg", image_bytes(), "image/jpeg")},
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["faceCount"] == 1
+    assert body["faces"][0]["bbox"] == [0, 0, 100, 100]
+
+
+def test_backend_compatibility_analysis_returns_contract():
+    settings = Settings(service_token="test-token", min_quality_score=0.5)
+    app = build_app(settings)
+    with TestClient(app) as client:
+        app.state.engine = FakeEngine()
+        response = client.post(
+            "/v1/faces/analyze",
+            headers={"Authorization": "Bearer test-token", "Content-Type": "image/jpeg"},
+            content=image_bytes(),
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["model"]["fingerprint"]) == 64
+    assert body["image"] == {"width": 32, "height": 32}
+    assert body["faces"][0]["quality"]["passed"] is True
+    assert body["faces"][0]["embedding"]

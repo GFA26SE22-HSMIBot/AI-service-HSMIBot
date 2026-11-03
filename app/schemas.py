@@ -47,3 +47,17 @@ class EnrollmentResponse(BaseModel):
     embedding: list[float]
     faceCount: int
     processingTimeMs: int
+
+
+class DetectionFace(BaseModel):
+    bbox: list[int] = Field(min_length=4, max_length=4)
+    detectionScore: float
+    quality: float
+
+
+class DetectionResponse(BaseModel):
+    status: Literal["COMPLETED"]
+    modelVersion: str
+    faces: list[DetectionFace]
+    faceCount: int
+    processingTimeMs: int
