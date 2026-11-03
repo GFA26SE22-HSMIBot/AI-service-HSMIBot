@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+import hashlib
+from pathlib import Path
 import cv2
 import numpy as np
 
@@ -10,6 +12,7 @@ class FaceEmbedding:
     embedding: np.ndarray
     bbox: tuple[int, int, int, int]
     quality: float
+    detection_score: float = 0.0
 
 
 class FaceEngine:
@@ -18,13 +21,28 @@ class FaceEngine:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.app = None
+        self.model_fingerprint = settings.effective_model_fingerprint
 
     def load(self) -> None:
         from insightface.app import FaceAnalysis
 
+        pack_root = Path(self.settings.model_root) / "models" / self.settings.model_name
+        model_files = [pack_root / "det_500m.onnx", pack_root / "w600k_mbf.onnx"]
+        if not all(path.is_file() for path in model_files):
+            raise FileNotFoundError(f"model pack is missing required files under {pack_root}")
+        hashes = []
+        for path in model_files:
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            hashes.append(digest.hexdigest())
+        self.model_fingerprint = hashlib.sha256("|".join(hashes).encode()).hexdigest()
+
         self.app = FaceAnalysis(
             name=self.settings.model_name,
             root=self.settings.model_root,
+            allowed_modules=["detection", "recognition"],
             providers=self.settings.provider_list,
         )
         self.app.prepare(ctx_id=0, det_size=(640, 640))
@@ -48,8 +66,17 @@ class FaceEngine:
             if min(width, height) < self.settings.min_face_size:
                 continue
             embedding = np.asarray(face.normed_embedding, dtype=np.float32)
+            if embedding.ndim != 1 or embedding.size != 512 or not np.isfinite(embedding).all():
+                raise RuntimeError("recognizer returned an invalid 512-D embedding")
             quality = self._quality(frame, x1, y1, x2, y2)
-            output.append(FaceEmbedding(embedding=embedding, bbox=(x1, y1, x2, y2), quality=quality))
+            output.append(
+                FaceEmbedding(
+                    embedding=embedding,
+                    bbox=(x1, y1, x2, y2),
+                    quality=quality,
+                    detection_score=round(float(getattr(face, "det_score", 0.0)), 6),
+                )
+            )
         return output
 
     @staticmethod

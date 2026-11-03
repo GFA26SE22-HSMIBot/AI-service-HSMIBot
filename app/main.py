@@ -1,15 +1,17 @@
 import asyncio
+import base64
 import json
 import logging
 import time
 from contextlib import asynccontextmanager
 
+import cv2
 import numpy as np
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
 
 from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
-from .schemas import EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
+from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
 from .security import require_service_token
 
 logger = logging.getLogger(__name__)
@@ -17,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 def build_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+
+    def model_fingerprint() -> str:
+        engine = getattr(app.state, "engine", None)
+        return getattr(engine, "model_fingerprint", settings.effective_model_fingerprint)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -45,7 +51,16 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/internal/v1/models", tags=["system"], dependencies=[Depends(require_service_token)])
     def models() -> dict[str, object]:
-        return {"models": [{"name": settings.model_name, "version": settings.face_model_version, "loaded": app.state.engine.loaded}]}
+        return {
+            "models": [{
+                "name": settings.model_name,
+                "detector": settings.detector_model,
+                "recognizer": settings.recognizer_model,
+                "version": settings.face_model_version,
+                "fingerprint": model_fingerprint(),
+                "loaded": app.state.engine.loaded,
+            }]
+        }
 
     async def read_image(upload: UploadFile) -> bytes:
         if upload.content_type not in {"image/jpeg", "image/png", "image/webp"}:
@@ -74,6 +89,58 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             return await asyncio.wait_for(extract(image), timeout=settings.request_timeout_seconds)
         except asyncio.TimeoutError as exc:
             raise HTTPException(status_code=504, detail="face inference timed out") from exc
+
+    @app.post("/internal/v1/detections", response_model=DetectionResponse, tags=["detection"], dependencies=[Depends(require_service_token)])
+    async def detect(image: UploadFile = File(...)) -> DetectionResponse:
+        started = time.perf_counter()
+        data = await read_image(image)
+        try:
+            faces = await extract_with_timeout(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return DetectionResponse(
+            status="COMPLETED",
+            modelVersion=settings.face_model_version,
+            faces=[DetectionFace(bbox=list(face.bbox), detectionScore=face.detection_score, quality=face.quality) for face in faces],
+            faceCount=len(faces),
+            processingTimeMs=int((time.perf_counter() - started) * 1000),
+        )
+
+    @app.post("/v1/faces/analyze", tags=["compatibility"], dependencies=[Depends(require_service_token)])
+    async def analyze(request: Request) -> dict[str, object]:
+        """Compatibility contract consumed by BE-HSMIBot FaceAiClient."""
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+        if content_type not in {"image/jpeg", "image/png", "image/webp"}:
+            raise HTTPException(status_code=415, detail="only JPEG, PNG and WebP images are supported")
+        data = await request.body()
+        if len(data) > settings.max_image_bytes:
+            raise HTTPException(status_code=413, detail="image exceeds configured size limit")
+        try:
+            faces = await extract_with_timeout(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise HTTPException(status_code=422, detail="image is not a valid JPEG/PNG/WebP image")
+        response_faces = []
+        for face in faces:
+            passed = face.quality >= settings.min_quality_score
+            response_faces.append({
+                "bbox": list(face.bbox),
+                "det_score": face.detection_score,
+                "quality": {"passed": passed, "score": face.quality, "reasons": [] if passed else ["LOW_QUALITY"]},
+                "embedding": base64.b64encode(face.embedding.astype("<f4").tobytes()).decode("ascii") if passed else None,
+            })
+        return {
+            "model": {
+                "detector": settings.detector_model,
+                "recognizer": settings.recognizer_model,
+                "fingerprint": model_fingerprint(),
+                "provider": settings.provider_list[0] if settings.provider_list else "CPUExecutionProvider",
+            },
+            "image": {"width": int(frame.shape[1]), "height": int(frame.shape[0])},
+            "faces": response_faces,
+        }
 
     @app.post("/internal/v1/recognitions", response_model=RecognitionResponse, tags=["recognition"], dependencies=[Depends(require_service_token)])
     async def recognize(

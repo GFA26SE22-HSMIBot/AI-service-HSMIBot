@@ -7,18 +7,21 @@ AI service độc lập cho Phase 1 của thiết kế HSMIBot. Service chỉ ph
 ```bash
 cp .env.example .env
 # Đổi SERVICE_TOKEN trong .env
+./scripts/setup_models.sh
 docker compose up -d --build
 curl http://localhost:8100/health
 curl http://localhost:8100/ready
 ```
 
-Lần chạy đầu tiên có thể tải model `buffalo_l` vào volume `face_models`; readiness chỉ trả 200 sau khi model đã sẵn sàng. Không expose port `8100` ra Internet nếu Spring Boot chạy cùng Docker network.
+Model pack `buffalo_sc` dùng đúng detector SCRFD 500M (`det_500m.onnx`) và recognizer `w600k_mbf.onnx`. Sau khi clone, chạy `scripts/setup_models.sh` trên Linux/macOS hoặc `powershell -ExecutionPolicy Bypass -File scripts/setup_models.ps1` trên Windows. Script tạo `models/buffalo_sc/`; thư mục model không commit vào Git vì kích thước/license. Readiness chỉ trả 200 sau khi model đã sẵn sàng.
 
 ## API
 
 - `GET /health`: liveness, không cần token.
 - `GET /ready`: readiness, yêu cầu model đã load.
 - `GET /internal/v1/models`: thông tin model, cần `Authorization: Bearer <SERVICE_TOKEN>`.
+- `POST /internal/v1/detections`: detect các khuôn mặt, trả bounding box, detection score và quality.
+- `POST /v1/faces/analyze`: contract nội bộ cho `BE-HSMIBot`; gửi raw image body và nhận embedding base64 float32 little-endian cho khuôn mặt đạt quality.
 - `POST /internal/v1/enrollments`: multipart `image` và `metadata` JSON (`requestId`, `modelVersion`); trả embedding để Spring Boot lưu theo enrollment.
 - `POST /internal/v1/recognitions`: multipart `image`, `metadata` JSON và `templates` JSON array. Mỗi template gồm `templateId`, `personId`, `embedding`, `active`.
 
