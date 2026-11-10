@@ -11,14 +11,16 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 
 from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
+from .rgbd import assess_modalities, decode_depth, decode_ir
 from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
-from .security import require_service_token
+from .security import service_token_dependency
 
 logger = logging.getLogger(__name__)
 
 
 def build_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    require_service_token = service_token_dependency(settings)
 
     def model_fingerprint() -> str:
         engine = getattr(app.state, "engine", None)
@@ -140,6 +142,53 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             },
             "image": {"width": int(frame.shape[1]), "height": int(frame.shape[0])},
             "faces": response_faces,
+        }
+
+    @app.post("/v1/faces/analyze-rgbd", tags=["rgbd"], dependencies=[Depends(require_service_token)])
+    async def analyze_rgbd(
+        rgb: UploadFile = File(...),
+        depth: UploadFile = File(...),
+        ir: UploadFile = File(...),
+    ) -> dict[str, object]:
+        """Aurora 930 endpoint: aligned RGB + 16-bit depth + IR capture gates."""
+        started = time.perf_counter()
+        rgb_data = await read_image(rgb)
+        depth_data = await depth.read(settings.max_image_bytes + 1)
+        ir_data = await ir.read(settings.max_image_bytes + 1)
+        if len(depth_data) > settings.max_image_bytes or len(ir_data) > settings.max_image_bytes:
+            raise HTTPException(status_code=413, detail="depth or ir image exceeds configured size limit")
+        try:
+            depth_frame = decode_depth(depth_data)
+            ir_frame = decode_ir(ir_data)
+            faces = await extract_with_timeout(rgb_data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        rgb_frame = cv2.imdecode(np.frombuffer(rgb_data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if rgb_frame is None:
+            raise HTTPException(status_code=422, detail="rgb image is not valid")
+        if depth_frame.shape != rgb_frame.shape[:2] or ir_frame.shape != rgb_frame.shape[:2]:
+            raise HTTPException(status_code=422, detail="rgb, depth and ir must have identical aligned dimensions")
+        output_faces = []
+        for face in faces:
+            modality = assess_modalities(depth_frame, ir_frame, face.bbox, settings)
+            quality_passed = face.quality >= settings.min_quality_score
+            passed = quality_passed and bool(modality["passed"])
+            reasons = ([] if quality_passed else ["LOW_QUALITY"]) + list(modality["reasons"])
+            output_faces.append({
+                "bbox": list(face.bbox),
+                "det_score": face.detection_score,
+                "quality": {"passed": passed, "score": face.quality, "reasons": reasons},
+                "depth": {key: value for key, value in modality.items() if key not in {"passed", "reasons", "method", "calibrated"}},
+                "liveness": {"passed": passed, "score": round((float(modality["depthScore"]) + float(modality["irScore"])) / 2, 4), "reasons": reasons, "method": modality["method"], "calibrated": modality["calibrated"]},
+                "embedding": base64.b64encode(face.embedding.astype("<f4").tobytes()).decode("ascii") if passed else None,
+            })
+        return {
+            "model": {"detector": settings.detector_model, "recognizer": settings.recognizer_model,
+                      "fingerprint": model_fingerprint(), "provider": settings.provider_list[0] if settings.provider_list else "CPUExecutionProvider"},
+            "image": {"width": int(rgb_frame.shape[1]), "height": int(rgb_frame.shape[0])},
+            "faces": output_faces,
+            "faceCount": len(output_faces),
+            "processingTimeMs": int((time.perf_counter() - started) * 1000),
         }
 
     @app.post("/internal/v1/recognitions", response_model=RecognitionResponse, tags=["recognition"], dependencies=[Depends(require_service_token)])
