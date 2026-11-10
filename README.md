@@ -13,7 +13,11 @@ curl http://localhost:8100/health
 curl http://localhost:8100/ready
 ```
 
-Model pack `buffalo_sc` dùng đúng detector SCRFD 500M (`det_500m.onnx`) và recognizer `w600k_mbf.onnx`. Sau khi clone, chạy `scripts/setup_models.sh` trên Linux/macOS hoặc `powershell -ExecutionPolicy Bypass -File scripts/setup_models.ps1` trên Windows. Script tạo `models/buffalo_sc/`; thư mục model không commit vào Git vì kích thước/license. Readiness chỉ trả 200 sau khi model đã sẵn sàng.
+Model pack mặc định là `antelopev2`: detector SCRFD-10G-KPS (`scrfd_10g_bnkps.onnx`) và recognizer ArcFace R100/Glint360K (`glintr100.onnx`). Đây là pack chính thức của InsightFace, khoảng 407 MB. Sau khi clone, chạy `scripts/setup_models.sh` trên Linux/macOS hoặc `powershell -ExecutionPolicy Bypass -File scripts/setup_models.ps1` trên Windows. Script tạo `models/antelopev2/`; thư mục model không commit vào Git vì kích thước/license. Readiness chỉ trả 200 sau khi model đã sẵn sàng.
+
+Service chạy ONNX Runtime CPU (`PROVIDERS=CPUExecutionProvider`). Embedding được chuẩn hoá 512 chiều và matching dùng cosine similarity. Nếu đổi model pack, fingerprint sẽ đổi để backend không dùng nhầm template của model cũ.
+
+Lưu ý license: model pretrained công khai của InsightFace được ghi rõ cho mục đích nghiên cứu phi thương mại; nếu HSMIBot dùng thương mại, nhóm cần kiểm tra và xin license phù hợp.
 
 ### Chạy trên Raspberry Pi 5
 

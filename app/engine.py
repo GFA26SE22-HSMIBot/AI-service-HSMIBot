@@ -27,7 +27,10 @@ class FaceEngine:
         from insightface.app import FaceAnalysis
 
         pack_root = Path(self.settings.model_root) / "models" / self.settings.model_name
-        model_files = [pack_root / "det_500m.onnx", pack_root / "w600k_mbf.onnx"]
+        model_files = [
+            pack_root / self.settings.detector_filename,
+            pack_root / self.settings.recognizer_filename,
+        ]
         if not all(path.is_file() for path in model_files):
             raise FileNotFoundError(f"model pack is missing required files under {pack_root}")
         hashes = []
