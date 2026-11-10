@@ -1,16 +1,19 @@
 # Raspberry Pi 5 local deployment
 
-Verified on 2026-11-10. Source base: `b04bfef83fb6e02eb5cb04cc00fce3f6f7e9d359`.
-The setup shell script was normalized to LF; `.gitattributes` now preserves LF for shell scripts.
+Updated and verified on 2026-11-10. Source: `a6349ee8bb81171a2fe99405e130b0727a2943a9`.
+The previous buffalo_sc deployment was replaced after candidate-container acceptance.
 
 ## Installed service
 
 - Host: `hsmibot@100.101.138.78` (Linux ARM64).
 - Source: `/home/hsmibot/AI-service-HSMIBot` on the Pi NVMe filesystem.
-- Image: `hsmibot-face-ai:pi5-b04bfef83fb6`.
+- Image: `hsmibot-face-ai:pi5-a6349ee8bb81`.
 - Container: `hsmibot-face-ai-face-ai-1`.
 - Endpoint on Pi: `http://127.0.0.1:8100`.
-- Private `.env` contains the generated `SERVICE_TOKEN`; do not share or commit it.
+- Private `.env` applies the updated local configuration, including its `SERVICE_TOKEN`; do not share or commit it.
+- The private Robot face-capture client configuration was synchronized to that token.
+- Models: antelopev2, SCRFD 10G KPS and ArcFace R100; CPUExecutionProvider.
+- Additional Pi thread settings: OMP_NUM_THREADS=2, OPENBLAS_NUM_THREADS=1, MKL_NUM_THREADS=1.
 - `compose.local.json` selects the image and limits the service to 2 CPUs.
 - Memory limit: 2 GiB. Models are mounted read-only; container filesystem is read-only.
 - Restart policy: `unless-stopped`. No Pi reboot was performed during acceptance.
@@ -43,24 +46,29 @@ Loopback on the Pi is not the loopback of a separate Robot container; container 
 
 ## Acceptance evidence
 
-- Container healthy, restart count 0; `/health` and `/ready` returned HTTP 200.
-- Authenticated `/internal/v1/models`: loaded true, CPUExecutionProvider.
-- Missing and incorrect tokens: HTTP 401.
-- Real detector HTTP inference on a synthetic 640 x 480 JPEG: HTTP 200, zero faces, approximately 0.191 seconds.
-- Real recognizer ONNX inference on a synthetic tensor: 512 finite outputs, approximately 0.039 seconds.
-- Observed memory after smoke tests: 180.8 MiB. This is not a load benchmark.
+- Container healthy, restart count 0; `/ready` returned HTTP 200 with the new model version.
+- Authenticated `/internal/v1/models`: loaded true, expected filenames and CPUExecutionProvider.
+- Missing token: HTTP 401.
+- API regression in ARM64 Docker: 6 passed, 0 failures, 0 errors, 0 skipped.
+- Official model archive passed the checksum pinned by the setup script.
+- Synthetic 640 x 480 JPEG inference: HTTP 200, zero faces, approximately 0.971 seconds.
+- Two concurrent requests using the previously captured real JPEG: both HTTP 200, nonempty detections, approximately 9.318 and 9.807 seconds. Returned embeddings, when quality passed, contained 512 finite floats.
+- The Robot's actual LocalAi client authenticated with the updated token and detected faces in that JPEG in approximately 6.035 seconds.
+- Observed memory after startup: 474.9 MiB. This is not peak memory or a sustained load benchmark.
+- Concurrent inference is close to the configured 10-second timeout; sustained-load acceptance remains pending.
 - All three existing Robot containers retained their original IDs and start times.
 - Dedicated build container stopped after image creation; build cache remains available.
 
-Model files in `models/buffalo_sc`:
+Model files in `models/antelopev2`:
 
 | File | SHA-256 |
 | --- | --- |
-| det_500m.onnx | 5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a |
-| w600k_mbf.onnx | 9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f |
+| scrfd_10g_bnkps.onnx | 5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91 |
+| glintr100.onnx | 4ab1d6435d639628a6f3e5008dd4f929edf4c4124b1a7169e1048f9fef534cdf |
 
 Private build logs and smoke evidence are under `/home/hsmibot/.local/state/hsmibot-face-ai`.
+The previous image, model pack and private configuration backups are retained for rollback.
 
 ## Remaining integration
 
-Robot Media worker integration, real camera recognition quality, RGB-D input and sustained concurrent inference have not been accepted by these smoke tests. The service does not yet automatically consume the Robot media journal or upload results to Backend. No Backend or navigation configuration was changed.
+These checks replayed an existing camera JPEG; they did not start another live capture/upload session. Real camera recognition quality, RGB-D input, compatibility with previously enrolled templates and sustained concurrent inference remain unverified for this model change. The opt-in Robot face-capture client remains separately operated; the AI container does not itself manage the Robot journal or upload to Backend. No Backend or navigation configuration was changed.
