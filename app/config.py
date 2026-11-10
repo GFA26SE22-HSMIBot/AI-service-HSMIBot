@@ -10,15 +10,17 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8100
     service_token: str = "change-me"
-    # InsightFace buffalo_sc is the minimal model pack containing SCRFD 500M
-    # (det_500m.onnx) and ArcFace w600k_mbf. Keep the two component names explicit so the
-    # selected models are visible in health/diagnostic responses.
-    model_name: str = "buffalo_sc"
-    detector_model: str = "scrfd_500m"
-    recognizer_model: str = "w600k_mbf"
+    # InsightFace antelopev2 pairs SCRFD-10G-KPS with ArcFace R100/Glint360K.
+    # Keep component names and filenames explicit so model selection is visible
+    # in diagnostics and the loader is not tied to one model pack.
+    model_name: str = "antelopev2"
+    detector_model: str = "scrfd_10g_kps"
+    recognizer_model: str = "arcface_r100"
+    detector_filename: str = "scrfd_10g_bnkps.onnx"
+    recognizer_filename: str = "glintr100.onnx"
     # InsightFace resolves packs under <root>/models/<model_name>.
     model_root: str = "/app"
-    face_model_version: str = "insightface-buffalo_sc-scrfd_500m-w600k_mbf"
+    face_model_version: str = "insightface-antelopev2-scrfd_10g_kps-arcface_r100"
     model_fingerprint: str = ""
     providers: str = "CPUExecutionProvider"
     max_image_size_mb: int = 5

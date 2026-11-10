@@ -57,7 +57,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             "models": [{
                 "name": settings.model_name,
                 "detector": settings.detector_model,
+                "detectorFile": settings.detector_filename,
                 "recognizer": settings.recognizer_model,
+                "recognizerFile": settings.recognizer_filename,
                 "version": settings.face_model_version,
                 "fingerprint": model_fingerprint(),
                 "loaded": app.state.engine.loaded,
