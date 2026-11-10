@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     uncertain_threshold: float = 0.34
     min_face_size: int = 40
     min_quality_score: float = 0.35
+    depth_min_mm: int = 300
+    depth_max_mm: int = 1500
+    depth_min_valid_ratio: float = 0.60
+    ir_min_value: int = 5
+    ir_min_valid_ratio: float = 0.60
+    ir_target_mean: float = 40.0
     max_templates_per_request: int = 1000
     log_level: str = "INFO"
 

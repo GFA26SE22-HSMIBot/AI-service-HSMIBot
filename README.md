@@ -22,6 +22,19 @@ Model pack `buffalo_sc` dùng đúng detector SCRFD 500M (`det_500m.onnx`) và r
 - `GET /internal/v1/models`: thông tin model, cần `Authorization: Bearer <SERVICE_TOKEN>`.
 - `POST /internal/v1/detections`: detect các khuôn mặt, trả bounding box, detection score và quality.
 - `POST /v1/faces/analyze`: contract nội bộ cho `BE-HSMIBot`; gửi raw image body và nhận embedding base64 float32 little-endian cho khuôn mặt đạt quality.
+- `POST /v1/faces/analyze-rgbd`: dành cho Pi/Aurora 930; multipart `rgb`, `depth` (PNG 16-bit, mm) và `ir` (grayscale), có depth-distance filter và liveness heuristic.
+
+Ví dụ gửi một bộ RGB-D từ Pi:
+
+```bash
+python3 scripts/rgbd_client.py \
+  --token "$SERVICE_TOKEN" \
+  --rgb frame.jpg \
+  --depth depth.png \
+  --ir ir.png
+```
+
+`depth.png` phải là ảnh grayscale 16-bit đã aligned với RGB, giá trị tính bằng millimetres. Liveness hiện là heuristic dựa trên depth + IR (`calibrated=false`), không thay thế chứng nhận anti-spoof.
 - `POST /internal/v1/enrollments`: multipart `image` và `metadata` JSON (`requestId`, `modelVersion`); trả embedding để Spring Boot lưu theo enrollment.
 - `POST /internal/v1/recognitions`: multipart `image`, `metadata` JSON và `templates` JSON array. Mỗi template gồm `templateId`, `personId`, `embedding`, `active`.
 

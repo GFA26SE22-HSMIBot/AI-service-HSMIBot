@@ -1,6 +1,7 @@
 import io
 import json
 
+import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -17,13 +18,19 @@ class FakeEngine:
         pass
 
     def extract(self, _image):
-        return [FaceEmbedding(np.ones(4, dtype=np.float32), (0, 0, 100, 100), 1.0)]
+        return [FaceEmbedding(np.ones(32, dtype=np.float32), (0, 0, 100, 100), 1.0)]
 
 
 def image_bytes():
     output = io.BytesIO()
     Image.new("RGB", (32, 32), "white").save(output, format="JPEG")
     return output.getvalue()
+
+
+def png_bytes(array):
+    ok, encoded = cv2.imencode(".png", array)
+    assert ok
+    return encoded.tobytes()
 
 
 def test_recognition_matches_supplied_template():
@@ -37,7 +44,7 @@ def test_recognition_matches_supplied_template():
             files={"image": ("face.jpg", image_bytes(), "image/jpeg")},
             data={
                 "metadata": json.dumps({"requestId": "req-1"}),
-                "templates": json.dumps([{ "templateId": "tpl-1", "personId": "person-1", "embedding": [1, 1, 1, 1] }]),
+                "templates": json.dumps([{ "templateId": "tpl-1", "personId": "person-1", "embedding": [1] * 32 }]),
             },
         )
     assert response.status_code == 200
@@ -85,3 +92,48 @@ def test_backend_compatibility_analysis_returns_contract():
     assert body["image"] == {"width": 32, "height": 32}
     assert body["faces"][0]["quality"]["passed"] is True
     assert body["faces"][0]["embedding"]
+
+
+def test_rgbd_endpoint_applies_depth_and_ir_gate():
+    settings = Settings(service_token="test-token")
+    app = build_app(settings)
+    depth = np.full((32, 32), 750, dtype=np.uint16)
+    ir = np.full((32, 32), 80, dtype=np.uint8)
+    with TestClient(app) as client:
+        app.state.engine = FakeEngine()
+        response = client.post(
+            "/v1/faces/analyze-rgbd",
+            headers={"Authorization": "Bearer test-token"},
+            files={
+                "rgb": ("face.jpg", image_bytes(), "image/jpeg"),
+                "depth": ("depth.png", png_bytes(depth), "image/png"),
+                "ir": ("ir.png", png_bytes(ir), "image/png"),
+            },
+        )
+    assert response.status_code == 200
+    face = response.json()["faces"][0]
+    assert face["depth"]["distanceMm"] == 750.0
+    assert face["liveness"]["passed"] is True
+    assert face["embedding"]
+
+
+def test_rgbd_endpoint_rejects_out_of_range_depth():
+    settings = Settings(service_token="test-token")
+    app = build_app(settings)
+    depth = np.full((32, 32), 2500, dtype=np.uint16)
+    ir = np.full((32, 32), 80, dtype=np.uint8)
+    with TestClient(app) as client:
+        app.state.engine = FakeEngine()
+        response = client.post(
+            "/v1/faces/analyze-rgbd",
+            headers={"Authorization": "Bearer test-token"},
+            files={
+                "rgb": ("face.jpg", image_bytes(), "image/jpeg"),
+                "depth": ("depth.png", png_bytes(depth), "image/png"),
+                "ir": ("ir.png", png_bytes(ir), "image/png"),
+            },
+        )
+    assert response.status_code == 200
+    face = response.json()["faces"][0]
+    assert face["liveness"]["passed"] is False
+    assert face["embedding"] is None

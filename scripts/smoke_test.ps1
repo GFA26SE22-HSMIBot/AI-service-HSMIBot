@@ -1,5 +1,7 @@
 param(
-    [string]$ImagePath
+    [string]$ImagePath,
+    [string]$DepthPath,
+    [string]$IrPath
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -28,6 +30,9 @@ try {
             default { 'image/jpeg' }
         }
         curl.exe -sS -X POST 'http://localhost:8100/v1/faces/analyze' -H "Authorization: Bearer $serviceToken" -H "Content-Type: $contentType" --data-binary "@$ImagePath"
+    }
+    if ($ImagePath -and $DepthPath -and $IrPath) {
+        curl.exe -sS -X POST 'http://localhost:8100/v1/faces/analyze-rgbd' -H "Authorization: Bearer $serviceToken" -F "rgb=@$ImagePath;type=$contentType" -F "depth=@$DepthPath;type=image/png" -F "ir=@$IrPath;type=image/png"
     }
 } finally {
     docker compose down
