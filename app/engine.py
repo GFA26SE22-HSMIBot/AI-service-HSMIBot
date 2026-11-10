@@ -26,6 +26,7 @@ class FaceEngine:
     def load(self) -> None:
         from insightface.app import FaceAnalysis
 
+        self.app = None
         pack_root = Path(self.settings.model_root) / "models" / self.settings.model_name
         model_files = [
             pack_root / self.settings.detector_filename,
@@ -40,15 +41,21 @@ class FaceEngine:
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(chunk)
             hashes.append(digest.hexdigest())
-        self.model_fingerprint = hashlib.sha256("|".join(hashes).encode()).hexdigest()
-
-        self.app = FaceAnalysis(
+        candidate = FaceAnalysis(
             name=self.settings.model_name,
             root=self.settings.model_root,
             allowed_modules=["detection", "recognition"],
             providers=self.settings.provider_list,
         )
-        self.app.prepare(ctx_id=0, det_size=(640, 640))
+        candidate.prepare(ctx_id=0, det_size=(640, 640))
+        # FaceAnalysis scans the entire pack. Reject an ambiguous pack selecting
+        # different weights from the files whose hashes identify our embeddings.
+        for task, expected in zip(("detection", "recognition"), model_files):
+            selected = getattr(candidate.models.get(task), "model_file", None)
+            if selected is None or Path(selected).resolve() != expected.resolve():
+                raise RuntimeError(f"loaded {task} weights do not match configured model file")
+        self.model_fingerprint = hashlib.sha256("|".join(hashes).encode()).hexdigest()
+        self.app = candidate
 
     @property
     def loaded(self) -> bool:
