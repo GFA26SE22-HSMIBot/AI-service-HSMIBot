@@ -15,6 +15,19 @@ curl http://localhost:8100/ready
 
 Model pack `buffalo_sc` dùng đúng detector SCRFD 500M (`det_500m.onnx`) và recognizer `w600k_mbf.onnx`. Sau khi clone, chạy `scripts/setup_models.sh` trên Linux/macOS hoặc `powershell -ExecutionPolicy Bypass -File scripts/setup_models.ps1` trên Windows. Script tạo `models/buffalo_sc/`; thư mục model không commit vào Git vì kích thước/license. Readiness chỉ trả 200 sau khi model đã sẵn sàng.
 
+### Chạy trên Raspberry Pi 5
+
+`Dockerfile` dùng image Python đa kiến trúc; file `docker-compose.pi.yml` ép build/runtime `linux/arm64` cho Pi 5:
+
+```bash
+cp .env.example .env
+./scripts/setup_models.sh
+docker compose -f docker-compose.pi.yml up -d --build
+curl http://127.0.0.1:8100/ready
+```
+
+Build lần đầu trên Pi có thể mất vài phút vì `insightface` cần build dependency native. Camera/Aurora driver gửi ảnh RGB-D vào `/v1/faces/analyze-rgbd`; container không tự đọc USB camera.
+
 ## API
 
 - `GET /health`: liveness, không cần token.
