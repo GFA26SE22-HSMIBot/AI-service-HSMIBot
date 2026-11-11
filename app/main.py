@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 
 from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
+from .fire import FireSmokeEngine
 from .rgbd import assess_modalities, decode_depth, decode_ir
 from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
 from .security import service_token_dependency
@@ -34,6 +35,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             logger.info("face model loaded: %s", settings.face_model_version)
         except Exception:
             logger.exception("face model failed to load")
+        app.state.fire_engine = FireSmokeEngine(settings)
+        if settings.fire_enabled:
+            try:
+                app.state.fire_engine.load()
+                logger.info("fire model loaded: %s", settings.fire_model_version)
+            except Exception:
+                logger.exception("fire model failed to load; face service remains available")
         app.state.inference_semaphore = asyncio.Semaphore(settings.max_concurrent_inferences)
         yield
 
@@ -63,6 +71,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 "version": settings.face_model_version,
                 "fingerprint": model_fingerprint(),
                 "loaded": app.state.engine.loaded,
+                "fire": {
+                    "name": settings.fire_model_name,
+                    "version": settings.fire_model_version,
+                    "filename": settings.fire_model_filename,
+                    "loaded": app.state.fire_engine.loaded,
+                },
             }]
         }
 
@@ -190,6 +204,30 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             "image": {"width": int(rgb_frame.shape[1]), "height": int(rgb_frame.shape[0])},
             "faces": output_faces,
             "faceCount": len(output_faces),
+            "processingTimeMs": int((time.perf_counter() - started) * 1000),
+        }
+
+    @app.post("/v1/fire/analyze", tags=["fire"], dependencies=[Depends(require_service_token)])
+    async def analyze_fire(image: UploadFile = File(...)) -> dict[str, object]:
+        if not settings.fire_enabled or not app.state.fire_engine.loaded:
+            raise HTTPException(status_code=503, detail="fire model is not ready")
+        started = time.perf_counter()
+        data = await read_image(image)
+        try:
+            detections, (width, height) = await asyncio.to_thread(app.state.fire_engine.detect, data)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        fire_detected = any(item.label == "fire" for item in detections)
+        smoke_detected = any(item.label == "smoke" for item in detections)
+        if settings.fire_debug:
+            logger.debug("Final fireDetected=%s smokeDetected=%s", fire_detected, smoke_detected)
+        return {
+            "status": "COMPLETED",
+            "model": {"name": settings.fire_model_name, "version": settings.fire_model_version, "provider": settings.provider_list[0] if settings.provider_list else "CPUExecutionProvider"},
+            "image": {"width": width, "height": height},
+            "detections": [{"label": item.label, "classId": item.class_id, "confidence": item.confidence, "bbox": list(item.bbox)} for item in detections],
+            "fireDetected": fire_detected,
+            "smokeDetected": smoke_detected,
             "processingTimeMs": int((time.perf_counter() - started) * 1000),
         }
 

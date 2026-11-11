@@ -38,6 +38,15 @@ class Settings(BaseSettings):
     ir_target_mean: float = 40.0
     max_templates_per_request: int = 1000
     log_level: str = "INFO"
+    fire_enabled: bool = True
+    fire_model_root: str = "/app"
+    fire_model_name: str = "fire_smoke"
+    fire_model_filename: str = "fire_smoke_yolov8n.onnx"
+    fire_model_version: str = "rabahdev-fire-smoke-yolov8n-dfire"
+    fire_confidence_threshold: float = 0.35
+    fire_iou_threshold: float = 0.45
+    fire_input_size: int = 640
+    fire_debug: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
 
