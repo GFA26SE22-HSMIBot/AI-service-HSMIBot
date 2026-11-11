@@ -1,0 +1,4 @@
+ultralytics==8.4.210
+opencv-python-headless==4.11.0.86
+numpy==1.26.4
+onnx==1.23.2

@@ -19,6 +19,34 @@ Service chạy ONNX Runtime CPU (`PROVIDERS=CPUExecutionProvider`). Embedding đ
 
 Lưu ý license: model pretrained công khai của InsightFace được ghi rõ cho mục đích nghiên cứu phi thương mại; nếu HSMIBot dùng thương mại, nhóm cần kiểm tra và xin license phù hợp.
 
+### Fire và smoke detection
+
+Service có endpoint tùy chọn `POST /v1/fire/analyze`. Model runtime là ONNX CPU, được export từ `best.pt` của [rabahdev/fire-smoke-yolov8n](https://huggingface.co/rabahdev/fire-smoke-yolov8n), với hai class `smoke` và `fire`. Bộ exporter được pin tại `requirements-fire-export.txt` để tạo ONNX nhất quán. Không cài PyTorch/Ultralytics vào image production hoặc Pi runtime. Tạo ONNX trên máy build x86_64:
+
+```bash
+python -m pip install -r requirements-fire-export.txt
+python scripts/setup_fire_model.py
+```
+
+Script tải `best.pt` và tạo `models/fire_smoke/fire_smoke_yolov8n.onnx`. Chỉ chuyển file ONNX sang Pi; không chạy exporter trên Pi. Trên Pi đặt file tại `models/fire_smoke/fire_smoke_yolov8n.onnx`, đặt các model InsightFace tại `models/antelopev2/`, rồi chạy:
+
+```bash
+docker compose -f docker-compose.pi.yml build
+docker compose -f docker-compose.pi.yml up -d
+curl --fail http://127.0.0.1:8100/ready
+docker compose -f docker-compose.pi.yml logs --tail 100 face-ai
+```
+
+Kiểm tra `GET /internal/v1/models` với Bearer token để xác nhận cả `loaded: true` cho face lẫn `fire.loaded: true`. Pi cần Docker build cho `linux/arm64`, file ONNX fire khoảng 12 MB, và không cần cài PyTorch. Gọi API:
+
+```bash
+curl -X POST http://127.0.0.1:8100/v1/fire/analyze \
+  -H "Authorization: Bearer $SERVICE_TOKEN" \
+  -F "image=@fire.jpg;type=image/jpeg"
+```
+
+Các metric trong model card là mAP50 0.754, precision 0.766 và recall 0.688 trên test split của D-Fire; đó không phải bảo đảm chính xác cho camera Aurora 930. Cần kiểm tra thêm frame ban đêm, khói mỏng, lửa nhỏ và ánh sáng màu đỏ trước khi dùng cảnh báo thật. Model card ghi license AGPL-3.0, cần review license trước khi đưa vào sản phẩm.
+
 ### Chạy trên Raspberry Pi 5
 
 `Dockerfile` dùng image Python đa kiến trúc; file `docker-compose.pi.yml` ép build/runtime `linux/arm64` cho Pi 5:
