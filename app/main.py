@@ -8,9 +8,11 @@ from contextlib import asynccontextmanager
 import cv2
 import numpy as np
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import JSONResponse
 
 from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
+from .enrollment import EnrollmentRejected, validate_photo
 from .fire import FireSmokeEngine
 from .rgbd import assess_modalities, decode_depth, decode_ir
 from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
@@ -107,6 +109,55 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             return await asyncio.wait_for(extract(image), timeout=settings.request_timeout_seconds)
         except asyncio.TimeoutError as exc:
             raise HTTPException(status_code=504, detail="face inference timed out") from exc
+
+    @app.post("/v1/faces/enroll", tags=["enrollment"], dependencies=[Depends(require_service_token)])
+    async def enroll_set(request: Request):
+        """BE compatibility: five base64 JPEG/PNG images, all-or-nothing validation.
+
+        No photo, template or enrollment state is retained by this service.
+        """
+        limit = 5 * ((settings.max_image_bytes + 2) // 3 * 4) + 4096
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > limit:
+                raise HTTPException(status_code=413, detail="enrollment exceeds configured size limit")
+            body.extend(chunk)
+        try:
+            payload = json.loads(body)
+            images = payload.get("images") if isinstance(payload, dict) else None
+            if not isinstance(images, list) or len(images) != 5:
+                raise EnrollmentRejected("FACE_ENROLLMENT_COUNT", 0, "Cần đúng 5 ảnh JPEG hoặc PNG.")
+            encoded, seen = [], set()
+            fingerprint = model_fingerprint()
+            for slot, value in enumerate(images, 1):
+                try:
+                    if not isinstance(value, str) or len(value) > (settings.max_image_bytes + 2) // 3 * 4:
+                        raise ValueError()
+                    data = base64.b64decode(value, validate=True)
+                    if not data or len(data) > settings.max_image_bytes or not (
+                            data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG\r\n\x1a\n")):
+                        raise ValueError()
+                except ValueError:
+                    raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Cần ảnh JPEG/PNG hợp lệ.") from None
+                try:
+                    faces = await extract_with_timeout(data)
+                except ValueError:
+                    raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Không đọc được ảnh.") from None
+                vector, digest = validate_photo(data, faces, slot, settings)
+                if digest in seen:
+                    raise EnrollmentRejected("FACE_DUPLICATE", slot, "Ảnh bị trùng, hãy chọn ảnh khác.")
+                if encoded and cosine_similarity(vector, encoded[0]) < settings.match_threshold:
+                    raise EnrollmentRejected("FACE_IDENTITY_MISMATCH", slot, "Các ảnh phải cùng một người.")
+                seen.add(digest)
+                encoded.append(vector)
+            if fingerprint != model_fingerprint():
+                raise HTTPException(status_code=503, detail="face model changed during enrollment")
+            return {"ok": True, "model": {"fingerprint": fingerprint},
+                    "embeddings": [base64.b64encode(v.astype("<f4").tobytes()).decode("ascii") for v in encoded]}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="enrollment must be valid JSON") from None
+        except EnrollmentRejected as rejected:
+            return JSONResponse(status_code=400, content=rejected.body)
 
     @app.post("/internal/v1/detections", response_model=DetectionResponse, tags=["detection"], dependencies=[Depends(require_service_token)])
     async def detect(image: UploadFile = File(...)) -> DetectionResponse:

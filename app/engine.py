@@ -13,6 +13,7 @@ class FaceEmbedding:
     bbox: tuple[int, int, int, int]
     quality: float
     detection_score: float = 0.0
+    landmarks: np.ndarray | None = None
 
 
 class FaceEngine:
@@ -85,6 +86,7 @@ class FaceEngine:
                     bbox=(x1, y1, x2, y2),
                     quality=quality,
                     detection_score=round(float(getattr(face, "det_score", 0.0)), 6),
+                    landmarks=np.asarray(face.kps, dtype=np.float32).copy(),
                 )
             )
         return output
