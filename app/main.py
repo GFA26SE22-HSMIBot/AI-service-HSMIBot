@@ -14,6 +14,7 @@ from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
 from .enrollment import EnrollmentRejected, validate_photo
 from .fire import FireSmokeEngine
+from .live_stream import LiveStreamWorker
 from .rgbd import assess_modalities, decode_depth, decode_ir
 from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
 from .security import service_token_dependency
@@ -45,7 +46,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 logger.exception("fire model failed to load; face service remains available")
         app.state.inference_semaphore = asyncio.Semaphore(settings.max_concurrent_inferences)
-        yield
+        live = LiveStreamWorker(settings, app.state.engine)
+        app.state.live_worker = live
+        live.start()
+        try:
+            yield
+        finally:
+            live.stop()
 
     app = FastAPI(title="HSMIBot Face AI", version="1.0.0", lifespan=lifespan)
     app.state.settings = settings

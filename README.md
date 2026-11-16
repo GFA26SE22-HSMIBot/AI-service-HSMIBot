@@ -1,6 +1,13 @@
 # HSMIBot Face AI
 
-AI service độc lập cho Phase 1 của thiết kế HSMIBot. Service chỉ phát hiện/căn chỉnh gián tiếp qua InsightFace, tạo embedding và so khớp với template do Spring Boot gửi vào. Service không biết House, không cấp quyền và không điều khiển robot.
+Repo AI độc lập của HSMIBot: phát hiện khuôn mặt (SCRFD) + embedding ArcFace R100, phục vụ enroll/analyze cho Backend, và **nhận diện live song song với camera stream**.
+
+```
+Pi MJPEG → (LIVE_STREAM_*) FaceEngine trong process này → Backend gallery/ingest → STOMP → FE
+Backend FACE_AI_URL=http://face-ai:8100 → /v1/faces/analyze|enroll (JWT service token)
+```
+
+Không có repo Vision Worker riêng. BE chỉ giữ API/gallery/STOMP; Robot chỉ stream; FE chỉ hiển thị.
 
 ## Chạy bằng Docker
 

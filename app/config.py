@@ -47,6 +47,20 @@ class Settings(BaseSettings):
     fire_iou_threshold: float = 0.45
     fire_input_size: int = 640
     fire_debug: bool = False
+    # Continuous live-camera recognition (MJPEG → this process → Backend). Opt-in.
+    live_stream_enabled: bool = False
+    live_stream_url: str = ""
+    live_stream_key: str = ""
+    live_backend_url: str = ""
+    live_gateway_key: str = ""
+    live_robot_id: int = 0
+    live_sample_fps: float = 1.0
+    live_gallery_refresh_sec: float = 30.0
+    live_reconnect_sec: float = 3.0
+    live_report_unverified: bool = False
+    live_known_min_similarity: float = 0.45
+    live_known_min_margin: float = 0.08
+    live_unknown_max_similarity: float = 0.25
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
 
