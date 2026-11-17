@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
-from .enrollment import EnrollmentRejected, validate_photo
+from .enrollment import EnrollmentRejected, embedding_for_slot
 from .fire import FireSmokeEngine
 from .live_stream import LiveStreamWorker
 from .rgbd import assess_modalities, decode_depth, decode_ir
@@ -129,38 +129,69 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             if len(body) + len(chunk) > limit:
                 raise HTTPException(status_code=413, detail="enrollment exceeds configured size limit")
             body.extend(chunk)
+        skip = settings.enrollment_skip_validation or settings.enrollment_relaxed
         try:
             payload = json.loads(body)
             images = payload.get("images") if isinstance(payload, dict) else None
             if not isinstance(images, list) or len(images) != 5:
-                raise EnrollmentRejected("FACE_ENROLLMENT_COUNT", 0, "Cần đúng 5 ảnh JPEG hoặc PNG.")
+                if skip:
+                    logger.warning("enrollment_skip: pad/truncate images to 5 (got %s)",
+                                   len(images) if isinstance(images, list) else None)
+                    images = list(images or [])[:5]
+                    while len(images) < 5:
+                        images.append("")
+                else:
+                    raise EnrollmentRejected("FACE_ENROLLMENT_COUNT", 0, "Cần đúng 5 ảnh JPEG hoặc PNG.")
             encoded, seen = [], set()
             fingerprint = model_fingerprint()
             for slot, value in enumerate(images, 1):
+                data = b""
                 try:
-                    if not isinstance(value, str) or len(value) > (settings.max_image_bytes + 2) // 3 * 4:
-                        raise ValueError()
-                    data = base64.b64decode(value, validate=True)
-                    if not data or len(data) > settings.max_image_bytes or not (
-                            data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG\r\n\x1a\n")):
-                        raise ValueError()
-                except ValueError:
-                    raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Cần ảnh JPEG/PNG hợp lệ.") from None
+                    if isinstance(value, str) and value:
+                        data = base64.b64decode(value, validate=False)
+                except Exception:  # noqa: BLE001
+                    data = b""
+                if not skip:
+                    try:
+                        if not isinstance(value, str) or len(value) > (settings.max_image_bytes + 2) // 3 * 4:
+                            raise ValueError()
+                        data = base64.b64decode(value, validate=True)
+                        if not data or len(data) > settings.max_image_bytes or not (
+                                data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG\r\n\x1a\n")):
+                            raise ValueError()
+                    except ValueError:
+                        raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Cần ảnh JPEG/PNG hợp lệ.") from None
+                faces = []
                 try:
-                    faces = await extract_with_timeout(data)
-                except ValueError:
-                    raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Không đọc được ảnh.") from None
-                vector, digest = validate_photo(data, faces, slot, settings)
-                if digest in seen:
-                    raise EnrollmentRejected("FACE_DUPLICATE", slot, "Ảnh bị trùng, hãy chọn ảnh khác.")
-                if encoded and cosine_similarity(vector, encoded[0]) < settings.match_threshold:
-                    raise EnrollmentRejected("FACE_IDENTITY_MISMATCH", slot, "Các ảnh phải cùng một người.")
+                    if data:
+                        faces = await extract_with_timeout(data)
+                except Exception:  # noqa: BLE001
+                    if not skip:
+                        raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Không đọc được ảnh.") from None
+                    faces = []
+                vector, digest = embedding_for_slot(data, faces, slot, settings)
+                if not skip:
+                    if vector is None:
+                        raise EnrollmentRejected("FACE_COUNT_INVALID", slot, "Cần đúng một khuôn mặt rõ ràng.")
+                    if digest in seen:
+                        raise EnrollmentRejected("FACE_DUPLICATE", slot, "Ảnh bị trùng, hãy chọn ảnh khác.")
+                    # Compare only against the first real embedding in the set.
+                    first = next((v for v in encoded if v is not None), None)
+                    if first is not None and cosine_similarity(vector, first) < settings.match_threshold:
+                        raise EnrollmentRejected("FACE_IDENTITY_MISMATCH", slot, "Các ảnh phải cùng một người.")
                 seen.add(digest)
                 encoded.append(vector)
             if fingerprint != model_fingerprint():
                 raise HTTPException(status_code=503, detail="face model changed during enrollment")
-            return {"ok": True, "model": {"fingerprint": fingerprint},
-                    "embeddings": [base64.b64encode(v.astype("<f4").tobytes()).decode("ascii") for v in encoded]}
+            # null slot = NO_FACE (skip mode); BE maps null → status NO_FACE, never a fake vector.
+            return {
+                "ok": True,
+                "model": {"fingerprint": fingerprint},
+                "embeddings": [
+                    None if v is None else base64.b64encode(v.astype("<f4").tobytes()).decode("ascii")
+                    for v in encoded
+                ],
+            }
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise HTTPException(status_code=400, detail="enrollment must be valid JSON") from None
         except EnrollmentRejected as rejected:

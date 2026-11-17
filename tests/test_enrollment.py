@@ -122,3 +122,28 @@ def test_model_switch_during_set_never_returns_mixed_embeddings(service):
 
     engine.extract = extract
     assert send(client, payload).status_code == 503
+
+
+def test_skip_validation_returns_null_embedding_for_missing_face_not_seeded(monkeypatch):
+    class Engine:
+        loaded = True
+        model_fingerprint = 'a' * 64
+
+        def load(self):
+            pass
+
+        def extract(self, _):
+            return []
+
+    monkeypatch.setattr('app.main.FaceEngine', lambda _: Engine())
+    settings = Settings(
+        service_token='test-token',
+        fire_enabled=False,
+        enrollment_skip_validation=True,
+    )
+    with TestClient(build_app(settings)) as client:
+        response = send(client, {'images': [photo(c) for c in ('red', 'green', 'blue', 'yellow', 'purple')]})
+    assert response.status_code == 200
+    body = response.json()
+    assert body['ok'] is True
+    assert body['embeddings'] == [None, None, None, None, None]

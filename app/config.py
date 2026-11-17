@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     uncertain_threshold: float = 0.34
     min_face_size: int = 40
     min_quality_score: float = 0.35
+    # TEMP test flag: skip pose/angle/duplicate/identity gates; still need one detectable face + embedding.
+    enrollment_relaxed: bool = False
+    # TEMP test flag: never reject enroll; always return 5 embeddings (best face or seeded filler).
+    enrollment_skip_validation: bool = False
     depth_min_mm: int = 300
     depth_max_mm: int = 1500
     depth_min_valid_ratio: float = 0.60

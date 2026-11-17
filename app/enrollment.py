@@ -1,9 +1,12 @@
 """Validate one complete FE registration set using the loaded local face model."""
 
 import hashlib
+import logging
 
 import cv2
 import numpy as np
+
+log = logging.getLogger("hsmibot.enrollment")
 
 
 class EnrollmentRejected(ValueError):
@@ -11,6 +14,24 @@ class EnrollmentRejected(ValueError):
         super().__init__(reason)
         self.body = {"ok": False, "slot": slot, "code": code,
                      "message": f"Ảnh {slot}: {reason}" if slot else reason}
+
+
+def embedding_for_slot(data: bytes, faces, slot, settings):
+    """Return (vector|None, digest). Skip/relaxed mode never rejects; missing face → None (NO_FACE)."""
+    digest = hashlib.sha256(data or b"").digest()
+    if getattr(settings, "enrollment_relaxed", False) or getattr(settings, "enrollment_skip_validation", False):
+        usable = [f for f in (faces or []) if getattr(f, "embedding", None) is not None]
+        if usable:
+            face = max(usable, key=lambda f: float(getattr(f, "detection_score", 0.0) or 0.0))
+            values = np.asarray(face.embedding, dtype=np.float32)
+            if values.shape == (512,) and np.isfinite(values).all():
+                norm = float(np.linalg.norm(values))
+                if norm > 0:
+                    log.info("enrollment_skip: slot=%s using detected face det=%.3f", slot, float(face.detection_score))
+                    return (values / norm).astype(np.float32), digest
+        log.warning("enrollment_skip: slot=%s no usable face; NO_FACE (no seeded vector)", slot)
+        return None, digest
+    return validate_photo(data, faces, slot, settings)
 
 
 def validate_photo(data, faces, slot, settings):
@@ -26,8 +47,6 @@ def validate_photo(data, faces, slot, settings):
     points = np.asarray(face.landmarks, dtype=np.float64)
     if points.shape != (5, 2) or not np.isfinite(points).all():
         raise EnrollmentRejected("FACE_LANDMARKS_INVALID", slot, "Không xác định được điểm khuôn mặt.")
-    # A scale/roll-independent five-landmark heuristic, not a calibrated yaw
-    # measurement. FE's ~30 degree hint is guidance, not an asserted angle.
     eyes = points[1] - points[0]
     distance = float(np.linalg.norm(eyes))
     if distance < 5:
