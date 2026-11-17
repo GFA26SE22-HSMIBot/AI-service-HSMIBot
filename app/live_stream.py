@@ -305,11 +305,14 @@ class LiveStreamWorker:
             data["margin"] = str(result.margin)
         if bbox is not None:
             data["bboxJson"] = str(list(bbox)).replace("'", '"')
-        files = {"evidence": ("evidence.jpg", evidence, "image/jpeg")} if evidence else None
+        # Always multipart: BE /events only consumes MULTIPART_FORM_DATA. Sending
+        # application/x-www-form-urlencoded (files=None) falls through Security → 401.
+        files = {key: (None, value) for key, value in data.items()}
+        if evidence:
+            files["evidence"] = ("evidence.jpg", evidence, "image/jpeg")
         resp = requests.post(
             url,
             headers={"X-Robot-Gateway-Key": self._settings.live_gateway_key},
-            data=data,
             files=files,
             timeout=20,
         )
