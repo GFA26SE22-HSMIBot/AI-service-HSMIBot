@@ -1,0 +1,10 @@
+services:
+  face-ai:
+    volumes:
+      - ./app:/app/app:ro
+    environment:
+      LIVE_GALLERY_REFRESH_SEC: "10"
+      LIVE_STREAM_ENABLED: "true"
+      ENROLLMENT_SKIP_VALIDATION: "false"
+      ENROLLMENT_RELAXED: "false"
+      LIVE_BACKEND_URL: "http://hsmibot-be:8080"

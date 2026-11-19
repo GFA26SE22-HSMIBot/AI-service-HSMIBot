@@ -147,3 +147,25 @@ def test_skip_validation_returns_null_embedding_for_missing_face_not_seeded(monk
     body = response.json()
     assert body['ok'] is True
     assert body['embeddings'] == [None, None, None, None, None]
+
+
+@pytest.mark.parametrize('color,code', [('black', 'FACE_TOO_DARK'), ('white', 'FACE_OVEREXPOSED')])
+def test_face_crop_exposure_is_rejected_with_slot(service, color, code):
+    client, engine, payload = service
+    payload['images'][0] = photo(color)
+    response = send(client, payload)
+    assert response.status_code == 400
+    assert response.json()['code'] == code
+    assert response.json()['slot'] == 1
+    assert 'embeddings' not in response.json()
+
+
+def test_inference_timeout_is_retryable_not_a_photo_rejection(service):
+    from fastapi import HTTPException
+    client, engine, payload = service
+    def timeout(_):
+        raise HTTPException(status_code=504, detail='face inference timed out')
+    engine.extract = timeout
+    response = send(client, payload)
+    assert response.status_code == 504
+    assert 'slot' not in response.json()
