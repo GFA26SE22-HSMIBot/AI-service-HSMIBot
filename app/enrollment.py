@@ -51,15 +51,32 @@ def validate_photo(data, faces, slot, settings):
     distance = float(np.linalg.norm(eyes))
     if distance < 5:
         raise EnrollmentRejected("FACE_LANDMARKS_INVALID", slot, "Điểm mắt không hợp lệ.")
-    offset = abs(float(np.dot(points[2] - (points[0] + points[1]) / 2, eyes / distance) / distance))
+    signed_offset = float(np.dot(points[2] - (points[0] + points[1]) / 2, eyes / distance) / distance)
+    offset = abs(signed_offset)
     if slot == 1 and offset > 0.18:
         raise EnrollmentRejected("FACE_NOT_FRONTAL", slot, "Ảnh gốc phải chính diện, nhìn thẳng.")
     if slot in (4, 5) and not 0.10 <= offset <= 0.65:
         raise EnrollmentRejected("FACE_ANGLE_MISSING", slot, "Cần ảnh nghiêng nhẹ sang trái hoặc phải.")
+    if slot == 4 and signed_offset <= 0:
+        raise EnrollmentRejected("FACE_ANGLE_MISSING", slot, "Cần ảnh nghiêng theo hướng trái đã chỉ dẫn.")
+    if slot == 5 and signed_offset >= 0:
+        raise EnrollmentRejected("FACE_ANGLE_MISSING", slot, "Cần ảnh nghiêng theo hướng phải đã chỉ dẫn.")
     values = np.asarray(face.embedding, dtype=np.float32)
     if values.shape != (512,) or not np.isfinite(values).all() or not 0.99 <= np.linalg.norm(values) <= 1.01:
         raise EnrollmentRejected("FACE_EMBEDDING_INVALID", slot, "Không tạo được embedding hợp lệ.")
     frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
     if frame is None:
         raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Ảnh JPEG/PNG không hợp lệ.")
+    x1, y1, x2, y2 = face.bbox
+    height, width = frame.shape[:2]
+    crop = frame[max(0, y1):min(height, y2), max(0, x1):min(width, x2)]
+    if crop.size == 0:
+        raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Vùng khuôn mặt không hợp lệ.")
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    # Check the face crop, not the background. Configurable starting points, not calibrated accuracy.
+    mean = float(gray.mean())
+    if mean < settings.enrollment_min_brightness:
+        raise EnrollmentRejected("FACE_TOO_DARK", slot, "Khuôn mặt quá tối, hãy tăng ánh sáng.")
+    if mean > settings.enrollment_max_brightness:
+        raise EnrollmentRejected("FACE_OVEREXPOSED", slot, "Khuôn mặt quá sáng, hãy giảm ánh sáng.")
     return values, hashlib.sha256(str(frame.shape).encode() + frame.tobytes()).digest()

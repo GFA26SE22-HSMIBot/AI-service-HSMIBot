@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     uncertain_threshold: float = 0.34
     min_face_size: int = 40
     min_quality_score: float = 0.35
+    enrollment_min_brightness: float = 25.0
+    enrollment_max_brightness: float = 240.0
     # TEMP test flag: skip pose/angle/duplicate/identity gates; still need one detectable face + embedding.
     enrollment_relaxed: bool = False
     # TEMP test flag: never reject enroll; always return 5 embeddings (best face or seeded filler).
@@ -65,6 +67,14 @@ class Settings(BaseSettings):
     live_known_min_similarity: float = 0.45
     live_known_min_margin: float = 0.08
     live_unknown_max_similarity: float = 0.25
+    live_track_iou_threshold: float = 0.25
+    live_track_ttl_sec: float = 2.0
+    live_identity_vote_window: int = 5
+    live_unknown_min_hits: int = 3
+    live_unknown_stable_sec: float = 2.0
+    live_evidence_interval_sec: float = 30.0
+    live_presence_interval_sec: float = 5.0
+    live_unverified_stable_sec: float = 10.0
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
 

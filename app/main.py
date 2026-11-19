@@ -165,7 +165,10 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 try:
                     if data:
                         faces = await extract_with_timeout(data)
-                except Exception:  # noqa: BLE001
+                except HTTPException:
+                    # Service/model/timeouts are retryable infrastructure failures, not bad photos.
+                    raise
+                except ValueError:
                     if not skip:
                         raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Không đọc được ảnh.") from None
                     faces = []
