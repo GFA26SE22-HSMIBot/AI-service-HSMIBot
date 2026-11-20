@@ -135,7 +135,7 @@ class FaceTracker:
             boxes = [np.asarray(face.bbox, dtype=np.float32) for face in ordered]
             keys = list(self._tracks)
             overlap = [[self._iou(box, self._tracks[key].bbox) for key in keys] for box in boxes]
-            ambiguous = self._ambiguous_tracks(overlap, keys)
+            ambiguous = self._ambiguous_tracks(overlap, keys, now)
             assigned = self._assign(overlap, keys)
 
             touched: list[tuple[Track, Any]] = []
@@ -171,14 +171,18 @@ class FaceTracker:
                 views.append(self._view(track, face, now))
             return views
 
-    def _ambiguous_tracks(self, overlap: list[list[float]], keys: list[str]) -> set[str]:
+    def _ambiguous_tracks(self, overlap: list[list[float]], keys: list[str], now: float) -> set[str]:
+        # A track unseen for longer than the identity gap has already lost its name and can
+        # no longer swap with anyone; counting it would keep a visible person unlabeled until
+        # the ghost expires.
+        live = [now - self._tracks[key].last_seen <= self._identity_gap_sec for key in keys]
         found: set[str] = set()
         for row in overlap:  # one face overlapping several tracks
-            close = [key for key, value in zip(keys, row) if value >= self._swap_iou]
+            close = [key for key, value, recent in zip(keys, row, live) if recent and value >= self._swap_iou]
             if len(close) >= 2:
                 found.update(close)
         for column, key in enumerate(keys):  # several faces claiming one track
-            if sum(1 for row in overlap if row[column] >= self._swap_iou) >= 2:
+            if live[column] and sum(1 for row in overlap if row[column] >= self._swap_iou) >= 2:
                 found.add(key)
         return found
 

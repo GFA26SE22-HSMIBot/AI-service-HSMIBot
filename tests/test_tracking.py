@@ -291,6 +291,32 @@ def test_faces_that_separate_again_are_recognised_afresh():
     assert [v.recognition_priority for v in apart] == [PRIORITY_NEW, PRIORITY_NEW]
 
 
+def test_a_ghost_track_that_left_long_ago_does_not_block_a_visible_person():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    tr.update([face(10, 10, 50, 50), face(50, 10, 90, 50)])
+    clock.advance(1)
+    tr.update([face(50, 10, 90, 50)])  # the left person walks out; their track lingers as a ghost
+    clock.advance(5)
+    # The remaining person leans toward where the ghost last stood (overlaps it, still matches itself).
+    near_ghost = tr.update([face(38, 10, 78, 50)])[0]
+    assert near_ghost.track_id == "t2"
+    assert near_ghost.result.reason != "TRACK_AMBIGUOUS"
+    assert near_ghost.recognition_priority == PRIORITY_NEW
+
+
+def test_a_track_that_just_disappeared_still_counts_as_a_swap_risk():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    left, right = tr.update([face(10, 10, 50, 50), face(50, 10, 90, 50)])
+    recognize(tr, right, known(2))
+    clock.advance(1)
+    # One frame later only one box is found, sitting between the two previous positions.
+    only = tr.update([face(30, 10, 70, 50)])[0]
+    assert only.result.reason == "TRACK_AMBIGUOUS"
+    assert only.recognition_priority is None
+
+
 def test_track_seen_again_after_a_long_gap_forgets_its_name():
     clock = Clock()
     tr = tracker(clock, identity_gap_sec=3)
