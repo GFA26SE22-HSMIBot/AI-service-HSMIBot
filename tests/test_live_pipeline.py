@@ -192,3 +192,19 @@ def test_unusable_face_is_reported_only_when_enabled_and_never_sent_to_arcface()
     assert recorder.jobs == []
     assert len(recorder.named("_safe_ingest")) == 1
     assert recorder.named("_safe_ingest")[0][0].reason == "NO_USABLE_FACE"
+
+
+def test_frame_rate_drops_while_nobody_is_in_view_and_recovers_with_a_face():
+    worker, engine, recorder = build(live_sample_fps=3.0, live_idle_fps=0.5, live_active_hold_sec=5.0)
+    worker._gallery_state = member_gallery()
+    assert worker._frame_interval() == 2.0          # empty camera: idle rate
+    engine.faces = [face()]
+    worker._track_frame(b"jpeg")
+    assert abs(worker._frame_interval() - 1 / 3) < 1e-9   # a face: full rate
+
+
+def test_adaptive_frame_rate_can_be_switched_off():
+    worker, _, _ = build(live_sample_fps=2.0, live_idle_fps=0.0)
+    assert worker._frame_interval() == 0.5
+    worker, _, _ = build(live_sample_fps=2.0, live_idle_fps=5.0)  # idle faster than active: ignored
+    assert worker._frame_interval() == 0.5

@@ -220,6 +220,8 @@ class LiveStreamWorker:
             cache_ttl_sec=settings.live_recognition_cache_ttl_sec,
             identity_gap_sec=settings.live_identity_gap_sec,
             swap_iou=settings.live_track_swap_iou,
+            match_gate=settings.live_track_match_gate,
+            max_size_change=settings.live_track_max_size_change,
         )
         self._recognizer = RecognitionWorker(
             self._recognize,
@@ -427,10 +429,10 @@ class LiveStreamWorker:
     def _loop(self) -> None:
         assert self._mjpeg is not None
         seq = 0
-        interval = 1.0 / max(0.2, min(self._settings.live_sample_fps, 10.0))
         self._refresh_gallery(force=True)
         while not self._stop.is_set():
             started = time.monotonic()
+            interval = self._frame_interval()
             self._refresh_gallery()
             jpeg, seq = self._mjpeg.buffer.take_if_newer(seq)
             if jpeg is None:
@@ -441,6 +443,16 @@ class LiveStreamWorker:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Tracking failed: %s", type(exc).__name__)
             _sleep_remaining(started, interval)
+
+    def _frame_interval(self) -> float:
+        """Seconds between processed frames: slow while nobody is in view, full rate otherwise."""
+        active = max(0.2, min(self._settings.live_sample_fps, 10.0))
+        idle = self._settings.live_idle_fps
+        if idle <= 0 or idle >= active:
+            return 1.0 / active
+        if self._tracker.has_recent_face(self._settings.live_active_hold_sec):
+            return 1.0 / active
+        return 1.0 / max(0.1, idle)
 
     def _track_frame(self, jpeg: bytes) -> None:
         """Detect + track one frame. Never runs ArcFace, so it never waits for it."""

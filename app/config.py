@@ -78,6 +78,14 @@ class Settings(BaseSettings):
     live_unknown_max_similarity: float = 0.25
     live_track_iou_threshold: float = 0.25
     live_track_ttl_sec: float = 2.0
+    # Track matching: besides IoU, a face continues a track when its centre is within this many
+    # face sizes of the position predicted from the track's velocity.
+    live_track_match_gate: float = 1.0
+    live_track_max_size_change: float = 2.0      # a face this many times bigger/smaller is another face
+    # Adaptive FPS: sample slowly while the camera sees nobody, at live_sample_fps once a face is
+    # (or was just) in view. 0 disables it. Starting values, to be tuned on the target CPU.
+    live_idle_fps: float = 0.7
+    live_active_hold_sec: float = 5.0
     # Recognition cache: ArcFace is slow, so a verified name is kept per track.
     # Starting values for tuning on the target CPU, not calibrated results.
     live_recognition_reverify_sec: float = 20.0  # re-check an identified person this often

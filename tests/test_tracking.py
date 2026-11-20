@@ -365,3 +365,131 @@ def test_event_and_presence_timestamps_are_recorded_on_the_track():
     tr.mark_presence(view.track_id)
     refreshed = one(tr)
     assert refreshed.last_event_at == tr.now() == refreshed.last_presence_at
+
+
+# ---------------------------------------------- motion-aware matching (slow frame rate)
+
+def walking(tr, clock, start_x, step, frames, width=90, height=120, y=50, dt=0.8):
+    """One face moving `step` px per frame; returns the views of every frame."""
+    views = []
+    for index in range(frames):
+        x = start_x + step * index
+        views.append(tr.update([face(x, y, x + width, y + height + y)], b"f")[0])
+        clock.advance(dt)
+    return views
+
+
+def test_a_walking_person_keeps_one_track_id_when_frames_are_far_apart():
+    # 60 px per 0.8 s on a 90 px face: IoU is only 0.2, below the 0.25 gate that used to drop the ID.
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    views = walking(tr, clock, 100, 60, 12)
+    assert {v.track_id for v in views} == {"t1"}
+    assert views[-1].hits == 12
+
+
+def test_a_fast_person_is_followed_by_the_predicted_position():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    # 110 px per 0.8 s is more than a face width: the plain distance rule alone would lose it.
+    views = walking(tr, clock, 0, 110, 10)
+    assert {v.track_id for v in views} == {"t1"}
+
+
+def test_a_jump_beyond_the_gate_starts_a_new_track_instead_of_guessing():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    first = one(tr, (100, 50, 190, 170))
+    clock.advance(0.8)
+    second = one(tr, (600, 50, 690, 170))
+    assert first.track_id != second.track_id
+
+
+def test_a_much_larger_or_smaller_face_is_not_the_same_track():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    first = one(tr, (100, 50, 190, 170))
+    clock.advance(0.8)
+    bigger = one(tr, (60, 10, 330, 330))  # same place, about three times the size
+    assert bigger.track_id != first.track_id
+
+
+def test_walking_past_a_standing_person_keeps_both_names():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    standing = (400, 50, 490, 170)
+    start = tr.update([face(0, 50, 90, 170), face(*standing)], b"f")
+    a, b = sorted(start, key=lambda v: v.bbox[0])
+    assert recognize(tr, a, known(1)) and recognize(tr, b, known(2))
+    for step in range(1, 5):
+        clock.advance(0.8)
+        x = 50 * step
+        views = sorted(tr.update([face(x, 50, x + 90, 170), face(*standing)], b"f"), key=lambda v: v.bbox[0])
+        assert [v.track_id for v in views] == [a.track_id, b.track_id]
+        assert [v.result.status for v in views] == ["KNOWN", "KNOWN"]
+        assert [v.result.entry.subject_id for v in views] == [1, 2]
+
+
+def test_two_people_crossing_lose_their_names_instead_of_swapping_them():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    start = tr.update([face(0, 50, 90, 170), face(300, 50, 390, 170)], b"f")
+    a, b = sorted(start, key=lambda v: v.bbox[0])
+    assert recognize(tr, a, known(1)) and recognize(tr, b, known(2))
+    names = []
+    for step in range(1, 7):
+        clock.advance(0.8)
+        views = tr.update([face(50 * step, 50, 50 * step + 90, 170), face(300 - 50 * step, 50, 390 - 50 * step, 170)], b"f")
+        names.append({(v.track_id, v.result.status, getattr(v.result.entry, "subject_id", None)) for v in views})
+    # While they overlap, no cached name may survive on a track that could have been swapped.
+    overlapping = [snapshot for snapshot in names if any(status == "UNVERIFIED" for _, status, _ in snapshot)]
+    assert overlapping, "crossing faces were never flagged as ambiguous"
+    for snapshot in names:
+        for track_id, status, subject in snapshot:
+            if status == "KNOWN":
+                assert (track_id, subject) in {(a.track_id, 1), (b.track_id, 2)}
+
+
+def test_a_small_box_inside_a_big_face_does_not_unlabel_the_big_face():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    big = one(tr, (100, 50, 220, 200))
+    assert recognize(tr, big, known(3))
+    clock.advance(0.8)
+    views = tr.update([face(100, 50, 220, 200), face(130, 80, 160, 115)], b"f")  # a fragment of the same face
+    named = [v for v in views if v.track_id == big.track_id][0]
+    assert named.result.status == "KNOWN" and named.result.entry.subject_id == 3
+
+
+def test_a_duplicate_track_of_the_same_face_does_not_keep_the_real_one_unlabeled():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    first = one(tr, (100, 50, 190, 170))
+    clock.advance(0.8)
+    jumped = one(tr, (330, 50, 420, 170))   # too far: a new track for what is really the same face
+    assert jumped.track_id != first.track_id
+    clock.advance(0.8)
+    back = one(tr, (340, 50, 430, 170))     # keeps following the new track only
+    assert back.track_id == jumped.track_id
+    assert back.result.reason != "TRACK_AMBIGUOUS"
+
+
+def test_velocity_is_reset_after_a_long_gap_so_a_returning_face_is_not_extrapolated():
+    clock = Clock()
+    tr = tracker(clock, identity_gap_sec=3)
+    walking(tr, clock, 100, 60, 5)      # last box at x=340, moving right
+    assert np.linalg.norm(tr._tracks["t1"].velocity) > 0
+    clock.advance(10)
+    back = one(tr, (345, 50, 435, 170))
+    assert back.track_id == "t1"
+    assert tr._tracks["t1"].velocity.tolist() == [0.0, 0.0]
+
+
+def test_has_recent_face_follows_the_last_sighting():
+    clock = Clock()
+    tr = tracker(clock)
+    assert not tr.has_recent_face(5)
+    one(tr)
+    assert tr.has_recent_face(5)
+    clock.advance(6)
+    assert not tr.has_recent_face(5)
