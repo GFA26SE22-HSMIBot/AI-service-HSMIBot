@@ -16,6 +16,24 @@ class FaceEmbedding:
     landmarks: np.ndarray | None = None
 
 
+@dataclass
+class DetectedFace:
+    """A face found by SCRFD that has not been embedded yet."""
+
+    bbox: tuple[int, int, int, int]
+    quality: float
+    detection_score: float
+    landmarks: np.ndarray
+
+
+class _AlignedFace:
+    """Minimal stand-in for insightface's Face: input `kps`, output `embedding`."""
+
+    def __init__(self, kps: np.ndarray):
+        self.kps = kps
+        self.embedding = None
+
+
 class FaceEngine:
     """InsightFace adapter. The model is loaded once at process startup."""
 
@@ -55,7 +73,7 @@ class FaceEngine:
             selected = getattr(candidate.models.get(task), "model_file", None)
             if selected is None or Path(selected).resolve() != expected.resolve():
                 raise RuntimeError(f"loaded {task} weights do not match configured model file")
-        if self.settings.onnx_intra_op_threads > 0:
+        if self.settings.onnx_intra_op_threads > 0 or self.settings.onnx_recognition_threads > 0:
             self._limit_threads(candidate)
         self.model_fingerprint = hashlib.sha256("|".join(hashes).encode()).hexdigest()
         self.app = candidate
@@ -65,10 +83,17 @@ class FaceEngine:
         # limits require recreating them from the same verified weight files.
         import onnxruntime
 
-        options = onnxruntime.SessionOptions()
-        options.intra_op_num_threads = self.settings.onnx_intra_op_threads
-        options.inter_op_num_threads = 1
-        for task in ("detection", "recognition"):
+        threads = {
+            "detection": self.settings.onnx_intra_op_threads,
+            # The live worker runs recognition beside detection; it may get its own share.
+            "recognition": self.settings.onnx_recognition_threads or self.settings.onnx_intra_op_threads,
+        }
+        for task, count in threads.items():
+            if count <= 0:
+                continue
+            options = onnxruntime.SessionOptions()
+            options.intra_op_num_threads = count
+            options.inter_op_num_threads = 1
             model = candidate.models[task]
             model.session = onnxruntime.InferenceSession(
                 model.model_file, sess_options=options, providers=self.settings.provider_list
@@ -106,6 +131,44 @@ class FaceEngine:
                 )
             )
         return output
+
+    def detect(self, image: bytes) -> tuple[np.ndarray, list["DetectedFace"]]:
+        """SCRFD only: faces, landmarks and a cheap quality score; no ArcFace.
+
+        The decoded frame is returned so a later `embed` call can reuse it.
+        """
+        if not self.loaded:
+            raise RuntimeError("face model is not ready")
+        frame = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError("image is not a valid JPEG/PNG/WebP image")
+        boxes, landmarks = self.app.models["detection"].detect(frame, max_num=0, metric="default")
+        faces: list[DetectedFace] = []
+        if boxes is None or landmarks is None:
+            return frame, faces
+        for row, points in zip(boxes, landmarks):
+            x1, y1, x2, y2 = [int(value) for value in row[:4]]
+            if min(x2 - x1, y2 - y1) < self.settings.min_face_size:
+                continue
+            faces.append(DetectedFace(
+                bbox=(x1, y1, x2, y2),
+                quality=self._quality(frame, x1, y1, x2, y2),
+                detection_score=round(float(row[4]), 6),
+                landmarks=np.asarray(points, dtype=np.float32).copy(),
+            ))
+        return frame, faces
+
+    def embed(self, frame: np.ndarray, face: "DetectedFace") -> np.ndarray:
+        """ArcFace embedding (L2-normalised, 512-D) for one detected face. The slow step."""
+        if not self.loaded:
+            raise RuntimeError("face model is not ready")
+        # ArcFaceONNX.get aligns on `kps` and stores the vector on the object it is given.
+        holder = _AlignedFace(kps=face.landmarks)
+        raw = np.asarray(self.app.models["recognition"].get(frame, holder), dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(raw))
+        if raw.size != 512 or not np.isfinite(raw).all() or norm <= 1e-12:
+            raise RuntimeError("recognizer returned an invalid 512-D embedding")
+        return raw / norm
 
     @staticmethod
     def _quality(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> float:

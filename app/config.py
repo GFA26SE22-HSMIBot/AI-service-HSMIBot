@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     # 0 keeps the ONNX Runtime default (one thread per visible core), which
     # oversubscribes a container whose CPU quota is below the host core count.
     onnx_intra_op_threads: int = 0
+    # Threads for ArcFace only; 0 = same as onnx_intra_op_threads. Lets the live
+    # worker keep CPU for detection/tracking while recognition runs beside it.
+    onnx_recognition_threads: int = 0
     max_image_size_mb: int = 5
     request_timeout_seconds: int = 10
     max_concurrent_inferences: int = 2
@@ -75,7 +78,16 @@ class Settings(BaseSettings):
     live_unknown_max_similarity: float = 0.25
     live_track_iou_threshold: float = 0.25
     live_track_ttl_sec: float = 2.0
-    live_identity_vote_window: int = 5
+    # Recognition cache: ArcFace is slow, so a verified name is kept per track.
+    # Starting values for tuning on the target CPU, not calibrated results.
+    live_recognition_reverify_sec: float = 20.0  # re-check an identified person this often
+    live_recognition_retry_sec: float = 5.0      # re-check UNKNOWN/UNVERIFIED this often
+    live_recognition_cache_ttl_sec: float = 30.0  # a name not re-verified by then reverts to UNVERIFIED
+    live_recognition_queue_size: int = 4         # jobs waiting for the single ArcFace worker
+    live_recognition_job_max_age_sec: float = 10.0  # drop waiting jobs older than this
+    live_identity_gap_sec: float = 3.0           # seen again after this gap: forget the name
+    live_track_swap_iou: float = 0.15            # faces overlapping this much may swap IDs
+    live_unknown_confirm_votes: int = 2          # agreeing UNKNOWN results before an alert
     live_unknown_min_hits: int = 3
     live_unknown_stable_sec: float = 2.0
     live_evidence_interval_sec: float = 30.0
