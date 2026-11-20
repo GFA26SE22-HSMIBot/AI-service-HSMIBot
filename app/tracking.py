@@ -1,8 +1,12 @@
 """Face tracker with a per-track recognition cache for the live worker.
 
 Tracking and recognition run on different threads. The tracker follows faces
-between frames by bounding-box IoU and remembers, per track, who ArcFace said
-the person was. Track IDs describe motion in one camera session and are never
+between frames and remembers, per track, who ArcFace said the person was.
+A face is matched to a track by box overlap (IoU) or by the distance between
+box centres, normalised by face size and measured from the position predicted
+from the track's velocity; a face whose size changed implausibly is never
+matched. The distance rule keeps one ID for a moving person even when frames
+are far apart, which IoU alone cannot. Track IDs describe motion in one camera session and are never
 an identity by themselves: a cached identity is only trusted while the track
 is continuous, unambiguous and recently verified, and an ArcFace result is
 only accepted for the exact track generation it was computed for.
@@ -21,7 +25,7 @@ Safety rules, all enforced here so the worker cannot bypass them:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import itertools
 import threading
@@ -63,6 +67,7 @@ class Track:
     best_evidence: Optional[bytes] = None
     subject_token: Optional[str] = None
     ambiguous: bool = False
+    velocity: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float32))  # centre, px/s
 
 
 @dataclass(frozen=True)
@@ -104,8 +109,16 @@ class FaceTracker:
         identity_gap_sec: float = 3.0,
         swap_iou: float = 0.15,
         job_timeout_sec: float = 30.0,
+        match_gate: float = 1.0,
+        max_size_change: float = 2.0,
+        max_predict_sec: float = 1.5,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        # Centre distance, in face sizes, beyond which a face cannot continue a track.
+        self._match_gate = max(0.1, match_gate)
+        # A face may be at most this many times larger/smaller (linear) than the track.
+        self._max_size_change = max(1.0, max_size_change)
+        self._max_predict_sec = max_predict_sec
         self._iou_threshold = iou_threshold
         self._ttl_sec = ttl_sec
         self._min_quality = min_quality
@@ -124,6 +137,12 @@ class FaceTracker:
     def now(self) -> float:
         return self._clock()
 
+    def has_recent_face(self, within_sec: float) -> bool:
+        """True if any face was seen in the last `within_sec` seconds (drives adaptive FPS)."""
+        with self._lock:
+            now = self._clock()
+            return any(now - track.last_seen <= within_sec for track in self._tracks.values())
+
     # ------------------------------------------------------------------ frames
 
     def update(self, detections: list[Any], evidence: Optional[bytes] = None) -> list[TrackView]:
@@ -134,9 +153,9 @@ class FaceTracker:
             ordered = sorted(detections, key=lambda face: float(face.bbox[0]))
             boxes = [np.asarray(face.bbox, dtype=np.float32) for face in ordered]
             keys = list(self._tracks)
-            overlap = [[self._iou(box, self._tracks[key].bbox) for key in keys] for box in boxes]
-            ambiguous = self._ambiguous_tracks(overlap, keys, now)
-            assigned = self._assign(overlap, keys)
+            affinity = [[self._affinity(box, self._tracks[key], now) for key in keys] for box in boxes]
+            ambiguous = self._ambiguous_tracks(affinity, keys, now)
+            assigned = self._assign(affinity, keys)
 
             touched: list[tuple[Track, Any]] = []
             for index, face in enumerate(ordered):
@@ -149,6 +168,7 @@ class FaceTracker:
                     track = self._tracks[key]
                     if now - track.last_seen > self._identity_gap_sec:
                         self._reset_identity(track, "RECOGNITION_PENDING")
+                    self._learn_motion(track, boxes[index], now)
                     track.bbox = boxes[index]
                     track.last_seen = now
                     track.hits += 1
@@ -160,36 +180,96 @@ class FaceTracker:
 
             # Overlapping faces can swap IDs; never keep a name across that.
             for left, right in itertools.combinations([track for track, _ in touched], 2):
-                if self._iou(left.bbox, right.bbox) >= self._swap_iou:
+                if self._iou(left.bbox, right.bbox) >= self._swap_iou and self._similar_size(left.bbox, right.bbox):
                     ambiguous.update((left.track_id, right.track_id))
             views = []
             for track, face in touched:
                 track.ambiguous = track.track_id in ambiguous
                 if track.ambiguous:
                     self._reset_identity(track, "TRACK_AMBIGUOUS")
+                elif track.note_reason == "TRACK_AMBIGUOUS":
+                    track.note_reason = None  # the faces separated; the track just awaits ArcFace
                 self._expire_identity(track, now)
                 views.append(self._view(track, face, now))
             return views
 
-    def _ambiguous_tracks(self, overlap: list[list[float]], keys: list[str], now: float) -> set[str]:
+    def _ambiguous_tracks(self, affinity: list[list[float]], keys: list[str], now: float) -> set[str]:
+        """Tracks that two faces, or two tracks and one face, compete for with similar claim.
+
+        A clear winner (the runner-up has under `_COMPETITOR_SHARE` of its affinity) is a
+        normal match, not an ambiguity: a person walking past another keeps their own ID.
+        """
         # A track unseen for longer than the identity gap has already lost its name and can
         # no longer swap with anyone; counting it would keep a visible person unlabeled until
         # the ghost expires.
         live = [now - self._tracks[key].last_seen <= self._identity_gap_sec for key in keys]
         found: set[str] = set()
-        for row in overlap:  # one face overlapping several tracks
-            close = [key for key, value, recent in zip(keys, row, live) if recent and value >= self._swap_iou]
-            if len(close) >= 2:
-                found.update(close)
+        for row in affinity:  # one face claimed by several tracks
+            claims = [(value, column) for column, value in enumerate(row) if live[column] and value > 0]
+            if len(claims) >= 2:
+                best = max(value for value, _ in claims)
+                close = [column for value, column in claims if value >= self._COMPETITOR_SHARE * best]
+                if len(close) >= 2:
+                    found.update(keys[column] for column in close)
         for column, key in enumerate(keys):  # several faces claiming one track
-            if live[column] and sum(1 for row in overlap if row[column] >= self._swap_iou) >= 2:
+            if not live[column]:
+                continue
+            claims = [row[column] for row in affinity if row[column] > 0]
+            if len(claims) >= 2 and sorted(claims)[-2] >= self._COMPETITOR_SHARE * max(claims):
                 found.add(key)
         return found
 
-    def _assign(self, overlap: list[list[float]], keys: list[str]) -> dict[int, str]:
+    _COMPETITOR_SHARE = 0.6
+
+    @staticmethod
+    def _centre(box: np.ndarray) -> np.ndarray:
+        return np.array([(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0], dtype=np.float32)
+
+    @staticmethod
+    def _size(box: np.ndarray) -> float:
+        return float(np.sqrt(max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])))
+
+    def _similar_size(self, left: np.ndarray, right: np.ndarray) -> bool:
+        small, large = sorted((self._size(left), self._size(right)))
+        return small > 0 and large / small <= self._max_size_change
+
+    def _affinity(self, box: np.ndarray, track: Track, now: float) -> float:
+        """How well `box` continues `track`: 0 means it cannot, up to 1 for a perfect match."""
+        track_size, face_size = self._size(track.bbox), self._size(box)
+        if track_size <= 1.0 or face_size <= 1.0:
+            return 0.0
+        if max(face_size / track_size, track_size / face_size) > self._max_size_change:
+            return 0.0  # a face does not grow or shrink this much between two frames
+        horizon = max(0.0, min(now - track.last_seen, self._max_predict_sec))
+        shift = np.concatenate([track.velocity * horizon] * 2)
+        predicted = track.bbox + shift
+        overlap = max(self._iou(box, track.bbox), self._iou(box, predicted))
+        if overlap < self._iou_threshold:
+            overlap = 0.0
+        centre = self._centre(box)
+        distance = min(
+            float(np.linalg.norm(centre - self._centre(predicted))),
+            float(np.linalg.norm(centre - self._centre(track.bbox))),
+        ) / track_size
+        nearness = max(0.0, 1.0 - distance / self._match_gate)
+        return max(overlap, nearness)
+
+    def _learn_motion(self, track: Track, box: np.ndarray, now: float) -> None:
+        elapsed = now - track.last_seen
+        if elapsed <= 0.0 or elapsed > self._identity_gap_sec:
+            track.velocity = np.zeros(2, dtype=np.float32)
+            return
+        velocity = (self._centre(box) - self._centre(track.bbox)) / elapsed
+        limit = 3.0 * self._size(track.bbox)  # faster than 3 face sizes per second is noise
+        speed = float(np.linalg.norm(velocity))
+        if speed > limit > 0:
+            velocity = velocity * (limit / speed)
+        track.velocity = (0.5 * track.velocity + 0.5 * velocity).astype(np.float32)
+
+    def _assign(self, affinity: list[list[float]], keys: list[str]) -> dict[int, str]:
         pairs = sorted(
-            ((value, row, column) for row, values in enumerate(overlap)
-             for column, value in enumerate(values) if value >= self._iou_threshold),
+            ((value, row, column) for row, values in enumerate(affinity)
+             for column, value in enumerate(values) if value > 0),
             key=lambda item: (-item[0], item[1], item[2]),
         )
         assigned: dict[int, str] = {}
