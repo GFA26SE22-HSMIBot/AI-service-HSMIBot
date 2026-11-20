@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     face_model_version: str = "insightface-antelopev2-scrfd_10g_kps-arcface_r100"
     model_fingerprint: str = ""
     providers: str = "CPUExecutionProvider"
+    # SCRFD input edge. Smaller is much faster on CPUs without AVX2 but misses
+    # small (far) faces; it does not change the embedding model fingerprint.
+    det_size: int = 640
+    # 0 keeps the ONNX Runtime default (one thread per visible core), which
+    # oversubscribes a container whose CPU quota is below the host core count.
+    onnx_intra_op_threads: int = 0
     max_image_size_mb: int = 5
     request_timeout_seconds: int = 10
     max_concurrent_inferences: int = 2
