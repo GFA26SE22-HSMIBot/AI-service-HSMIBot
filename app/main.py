@@ -21,6 +21,9 @@ from .security import service_token_dependency
 
 logger = logging.getLogger(__name__)
 
+# Photos per enrollment request: 1 for a visitor, 5 for a household member.
+ENROLLMENT_SET_SIZES = (1, 5)
+
 
 def build_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
@@ -133,7 +136,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         try:
             payload = json.loads(body)
             images = payload.get("images") if isinstance(payload, dict) else None
-            if not isinstance(images, list) or len(images) != 5:
+            # A visitor is enrolled from one photo, a household member from the full set of five.
+            if not isinstance(images, list) or len(images) not in ENROLLMENT_SET_SIZES:
                 if skip:
                     logger.warning("enrollment_skip: pad/truncate images to 5 (got %s)",
                                    len(images) if isinstance(images, list) else None)
@@ -141,7 +145,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     while len(images) < 5:
                         images.append("")
                 else:
-                    raise EnrollmentRejected("FACE_ENROLLMENT_COUNT", 0, "Cần đúng 5 ảnh JPEG hoặc PNG.")
+                    raise EnrollmentRejected("FACE_ENROLLMENT_COUNT", 0, "Cần 1 ảnh (visitor) hoặc đúng 5 ảnh (thành viên).")
             encoded, seen = [], set()
             fingerprint = model_fingerprint()
             for slot, value in enumerate(images, 1):
