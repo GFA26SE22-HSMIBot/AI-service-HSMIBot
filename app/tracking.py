@@ -1,96 +1,373 @@
-"""Small in-process face tracker used by the live worker.
+"""Face tracker with a per-track recognition cache for the live worker.
 
-Track IDs describe motion in one camera session and are never treated as a
-person identity. Identity is voted independently from gallery matches.
+Tracking and recognition run on different threads. The tracker follows faces
+between frames by bounding-box IoU and remembers, per track, who ArcFace said
+the person was. Track IDs describe motion in one camera session and are never
+an identity by themselves: a cached identity is only trusted while the track
+is continuous, unambiguous and recently verified, and an ArcFace result is
+only accepted for the exact track generation it was computed for.
+
+Safety rules, all enforced here so the worker cannot bypass them:
+
+* A track without a verified identity is shown as UNVERIFIED, never guessed.
+* Two overlapping faces (possible ID swap) lose their identities and are
+  recognised again once they separate.
+* A track seen again after a long gap (the person may have left and someone
+  else taken the same spot) loses its identity.
+* An identified person is re-verified periodically; a different answer first
+  drops the label to UNVERIFIED and needs two agreeing results to change it.
+* A result computed for an older generation (ID swap, gallery change, track
+  expired) is discarded.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import itertools
+import threading
 import time
-from typing import Any
+from typing import Any, Callable, Optional
 
 import numpy as np
+
+from .identity import IDENTIFIED, MatchResult
+
+PRIORITY_NEW = 0        # no identity yet: the person is waiting for a label
+PRIORITY_RETRY = 1      # unknown/unverified/conflicting: look again soon
+PRIORITY_REVERIFY = 2   # identified and still trusted: periodic confirmation only
+
+_NEVER = float("-inf")
 
 
 @dataclass
 class Track:
     track_id: str
+    generation: int
     bbox: np.ndarray
+    quality: float
     first_seen: float
     last_seen: float
     hits: int = 1
-    votes: list[Any] = field(default_factory=list)
-    last_event_at: float = 0.0
-    last_presence_at: float = 0.0
+    identity: Optional[MatchResult] = None
+    verified_at: float = 0.0
+    confirmations: int = 0
+    candidate: Optional[MatchResult] = None
+    candidate_count: int = 0
+    note_reason: Optional[str] = None
+    job_pending: bool = False
+    pending_since: float = 0.0
+    last_attempt_at: float = _NEVER
+    last_event_at: float = _NEVER
+    last_presence_at: float = _NEVER
     best_quality: float = -1.0
-    best_evidence: bytes | None = None
+    best_evidence: Optional[bytes] = None
+    subject_token: Optional[str] = None
+    ambiguous: bool = False
 
 
 @dataclass(frozen=True)
-class TrackedFace:
-    track: Track
+class TrackView:
+    """Immutable snapshot of one track for the frame that was just processed."""
+
+    track_id: str
+    generation: int
     face: Any
-    result: Any
+    bbox: tuple[float, float, float, float]
+    quality: float
+    hits: int
+    stable_sec: float
+    result: MatchResult
+    confirmations: int
+    subject_token: Optional[str]
+    best_evidence: Optional[bytes]
+    last_event_at: float
+    last_presence_at: float
+    recognition_priority: Optional[int]
+
+
+def _identity_key(result: MatchResult) -> tuple:
+    if result.status in IDENTIFIED and result.entry is not None:
+        return (result.status, result.entry.subject_kind, result.entry.subject_id)
+    return (result.status, None, None)
 
 
 class FaceTracker:
-    def __init__(self, iou_threshold: float = 0.25, ttl_sec: float = 2.0, vote_window: int = 5) -> None:
+    def __init__(
+        self,
+        iou_threshold: float = 0.25,
+        ttl_sec: float = 2.0,
+        *,
+        min_quality: float = 0.0,
+        reverify_sec: float = 20.0,
+        retry_sec: float = 5.0,
+        cache_ttl_sec: float = 30.0,
+        identity_gap_sec: float = 3.0,
+        swap_iou: float = 0.15,
+        job_timeout_sec: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._iou_threshold = iou_threshold
         self._ttl_sec = ttl_sec
-        self._vote_window = vote_window
+        self._min_quality = min_quality
+        self._reverify_sec = reverify_sec
+        self._retry_sec = retry_sec
+        self._cache_ttl_sec = cache_ttl_sec
+        self._identity_gap_sec = identity_gap_sec
+        self._swap_iou = swap_iou
+        self._job_timeout_sec = job_timeout_sec
+        self._clock = clock
+        self._lock = threading.RLock()
         self._tracks: dict[str, Track] = {}
         self._next_id = 1
+        self._generations = itertools.count(1)
 
-    def update(self, detections: list[tuple[Any, Any]], evidence: bytes | None) -> list[TrackedFace]:
-        now = time.monotonic()
-        self._expire(now)
-        unmatched = set(self._tracks)
-        output: list[TrackedFace] = []
-        for face, result in sorted(detections, key=lambda item: float(item[0].bbox[0])):
-            bbox = np.asarray(face.bbox, dtype=np.float32)
-            candidates = [(self._iou(bbox, self._tracks[key].bbox), key) for key in unmatched]
-            score, key = max(candidates, default=(0.0, ""))
-            if score < self._iou_threshold:
-                key = f"t{self._next_id}"
-                self._next_id += 1
-                track = Track(key, bbox, now, now)
-                self._tracks[key] = track
-            else:
-                unmatched.remove(key)
-                track = self._tracks[key]
-                track.bbox = bbox
-                track.last_seen = now
-                track.hits += 1
-            track.votes.append(result)
-            if len(track.votes) > self._vote_window:
-                del track.votes[:-self._vote_window]
-            quality = float(face.quality)
-            if evidence is not None and quality > track.best_quality:
-                track.best_quality = quality
-                track.best_evidence = evidence
-            output.append(TrackedFace(track, face, self._stable_result(track)))
-        return output
+    def now(self) -> float:
+        return self._clock()
 
-    def stable_for(self, track: Track) -> float:
-        return max(0.0, track.last_seen - track.first_seen)
+    # ------------------------------------------------------------------ frames
 
-    def _stable_result(self, track: Track):
-        # A known identity needs a majority in the current window. UNKNOWN and
-        # UNVERIFIED are also smoothed so one poor frame never changes a label.
-        groups: dict[tuple[str, str], list[Any]] = {}
-        for result in track.votes:
-            identity = ""
-            if result.entry is not None:
-                identity = f"{result.entry.subject_kind}:{result.entry.subject_id}"
-            groups.setdefault((result.status, identity), []).append(result)
-        winner = max(groups.values(), key=len)
-        return max(winner, key=lambda r: r.similarity if r.similarity is not None else -1.0)
+    def update(self, detections: list[Any], evidence: Optional[bytes] = None) -> list[TrackView]:
+        """Match this frame's detections to tracks. Detections need `.bbox` and `.quality`."""
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            ordered = sorted(detections, key=lambda face: float(face.bbox[0]))
+            boxes = [np.asarray(face.bbox, dtype=np.float32) for face in ordered]
+            keys = list(self._tracks)
+            overlap = [[self._iou(box, self._tracks[key].bbox) for key in keys] for box in boxes]
+            ambiguous = self._ambiguous_tracks(overlap, keys)
+            assigned = self._assign(overlap, keys)
+
+            touched: list[tuple[Track, Any]] = []
+            for index, face in enumerate(ordered):
+                key = assigned.get(index)
+                if key is None:
+                    track = Track(f"t{self._next_id}", next(self._generations), boxes[index], 0.0, now, now)
+                    self._next_id += 1
+                    self._tracks[track.track_id] = track
+                else:
+                    track = self._tracks[key]
+                    if now - track.last_seen > self._identity_gap_sec:
+                        self._reset_identity(track, "RECOGNITION_PENDING")
+                    track.bbox = boxes[index]
+                    track.last_seen = now
+                    track.hits += 1
+                track.quality = float(face.quality)
+                if evidence is not None and track.quality > track.best_quality:
+                    track.best_quality = track.quality
+                    track.best_evidence = evidence
+                touched.append((track, face))
+
+            # Overlapping faces can swap IDs; never keep a name across that.
+            for left, right in itertools.combinations([track for track, _ in touched], 2):
+                if self._iou(left.bbox, right.bbox) >= self._swap_iou:
+                    ambiguous.update((left.track_id, right.track_id))
+            views = []
+            for track, face in touched:
+                track.ambiguous = track.track_id in ambiguous
+                if track.ambiguous:
+                    self._reset_identity(track, "TRACK_AMBIGUOUS")
+                self._expire_identity(track, now)
+                views.append(self._view(track, face, now))
+            return views
+
+    def _ambiguous_tracks(self, overlap: list[list[float]], keys: list[str]) -> set[str]:
+        found: set[str] = set()
+        for row in overlap:  # one face overlapping several tracks
+            close = [key for key, value in zip(keys, row) if value >= self._swap_iou]
+            if len(close) >= 2:
+                found.update(close)
+        for column, key in enumerate(keys):  # several faces claiming one track
+            if sum(1 for row in overlap if row[column] >= self._swap_iou) >= 2:
+                found.add(key)
+        return found
+
+    def _assign(self, overlap: list[list[float]], keys: list[str]) -> dict[int, str]:
+        pairs = sorted(
+            ((value, row, column) for row, values in enumerate(overlap)
+             for column, value in enumerate(values) if value >= self._iou_threshold),
+            key=lambda item: (-item[0], item[1], item[2]),
+        )
+        assigned: dict[int, str] = {}
+        taken: set[int] = set()
+        for _, row, column in pairs:
+            if row in assigned or column in taken:
+                continue
+            assigned[row] = keys[column]
+            taken.add(column)
+        return assigned
 
     def _expire(self, now: float) -> None:
         self._tracks = {
             key: track for key, track in self._tracks.items()
             if now - track.last_seen <= self._ttl_sec
         }
+
+    # --------------------------------------------------------------- identity
+
+    def _reset_identity(self, track: Track, reason: str, *, new_generation: bool = True) -> None:
+        track.identity = None
+        track.candidate = None
+        track.candidate_count = 0
+        track.confirmations = 0
+        track.verified_at = 0.0
+        track.note_reason = reason
+        track.last_attempt_at = _NEVER
+        if new_generation:
+            # Results still being computed belong to the old identity.
+            track.generation = next(self._generations)
+            track.job_pending = False
+
+    def _expire_identity(self, track: Track, now: float) -> None:
+        identity = track.identity
+        if identity is None or identity.status not in IDENTIFIED:
+            return
+        valid_until = getattr(identity.entry, "valid_until", None)
+        if valid_until is not None and valid_until <= datetime.now(timezone.utc):
+            self._reset_identity(track, "IDENTITY_EXPIRED")
+        elif now - track.verified_at > self._cache_ttl_sec:
+            self._reset_identity(track, "RECOGNITION_EXPIRED", new_generation=False)
+
+    def _display(self, track: Track) -> MatchResult:
+        if track.identity is not None:
+            return track.identity
+        if track.quality < self._min_quality:
+            reason = "NO_USABLE_FACE"
+        else:
+            reason = track.note_reason or "RECOGNITION_PENDING"
+        return MatchResult("UNVERIFIED", reason, None, None, None)
+
+    def _priority(self, track: Track, now: float) -> Optional[int]:
+        if track.ambiguous or track.quality < self._min_quality:
+            return None
+        if track.job_pending and now - track.pending_since < self._job_timeout_sec:
+            return None
+        identity = track.identity
+        if identity is None:
+            return PRIORITY_NEW
+        if identity.status in IDENTIFIED:
+            return PRIORITY_REVERIFY if now - track.verified_at >= self._reverify_sec else None
+        return PRIORITY_RETRY if now - track.last_attempt_at >= self._retry_sec else None
+
+    def _view(self, track: Track, face: Any, now: float) -> TrackView:
+        x1, y1, x2, y2 = (float(value) for value in track.bbox)
+        return TrackView(
+            track_id=track.track_id,
+            generation=track.generation,
+            face=face,
+            bbox=(x1, y1, x2, y2),
+            quality=track.quality,
+            hits=track.hits,
+            stable_sec=max(0.0, track.last_seen - track.first_seen),
+            result=self._display(track),
+            confirmations=track.confirmations,
+            subject_token=track.subject_token,
+            best_evidence=track.best_evidence,
+            last_event_at=track.last_event_at,
+            last_presence_at=track.last_presence_at,
+            recognition_priority=self._priority(track, now),
+        )
+
+    # ------------------------------------------------------------ recognition
+
+    def begin_recognition(self, track_id: str, generation: int) -> bool:
+        """Claim the track for one ArcFace job; False if it is gone, stale or already claimed."""
+        with self._lock:
+            track = self._tracks.get(track_id)
+            now = self._clock()
+            if track is None or track.generation != generation:
+                return False
+            if track.job_pending and now - track.pending_since < self._job_timeout_sec:
+                return False
+            track.job_pending = True
+            track.pending_since = now
+            track.last_attempt_at = now
+            return True
+
+    def release_recognition(self, track_id: str, generation: int) -> None:
+        """The claimed job produced no usable result (dropped, stale or failed); allow another."""
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is not None and track.generation == generation and track.job_pending:
+                track.job_pending = False
+                track.last_attempt_at = _NEVER
+
+    def is_current(self, track_id: str, generation: int) -> bool:
+        with self._lock:
+            track = self._tracks.get(track_id)
+            return track is not None and track.generation == generation
+
+    def apply_recognition(
+        self, track_id: str, generation: int, result: MatchResult, subject_token: Optional[str] = None,
+    ) -> bool:
+        """Store an ArcFace result for the exact track generation it was computed for."""
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is None or track.generation != generation:
+                return False
+            now = self._clock()
+            track.job_pending = False
+            track.last_attempt_at = now
+            if track.subject_token is None:
+                track.subject_token = subject_token
+            self._expire_identity(track, now)
+            self._merge(track, result, now)
+            return True
+
+    def _adopt(self, track: Track, result: MatchResult, confirmations: int, now: float) -> None:
+        track.identity = result
+        track.verified_at = now
+        track.confirmations = confirmations
+        track.candidate = None
+        track.candidate_count = 0
+        track.note_reason = None
+
+    def _merge(self, track: Track, result: MatchResult, now: float) -> None:
+        current = track.identity
+        if track.candidate is not None:
+            # Conflict pending: only two agreeing results may change the label.
+            if _identity_key(result) == _identity_key(track.candidate):
+                self._adopt(track, result, track.candidate_count + 1, now)
+            else:
+                track.candidate, track.candidate_count = result, 1
+                track.last_attempt_at = _NEVER
+            return
+        if current is None:
+            self._adopt(track, result, 1, now)
+        elif _identity_key(result) == _identity_key(current):
+            self._adopt(track, result, track.confirmations + 1, now)
+        elif current.status in IDENTIFIED:
+            if result.status == "UNVERIFIED":
+                return  # inconclusive: keep the label, do not refresh its age
+            # A trusted name is contradicted. Show nothing rather than the wrong thing.
+            track.identity = MatchResult("UNVERIFIED", "IDENTITY_CONFLICT", None, None, None)
+            track.candidate, track.candidate_count = result, 1
+            track.confirmations = 0
+            track.verified_at = now
+            track.last_attempt_at = _NEVER
+        else:
+            # UNKNOWN/UNVERIFIED -> anything: same trust as a first answer.
+            self._adopt(track, result, 1, now)
+
+    def invalidate_identities(self, reason: str = "GALLERY_CHANGED") -> None:
+        """Gallery changed (revoke, new member, model change): every cached name is stale."""
+        with self._lock:
+            for track in self._tracks.values():
+                self._reset_identity(track, reason)
+
+    # ----------------------------------------------------------------- events
+
+    def mark_event(self, track_id: str) -> None:
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is not None:
+                track.last_event_at = self._clock()
+
+    def mark_presence(self, track_id: str) -> None:
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is not None:
+                track.last_presence_at = self._clock()
 
     @staticmethod
     def _iou(a: np.ndarray, b: np.ndarray) -> float:

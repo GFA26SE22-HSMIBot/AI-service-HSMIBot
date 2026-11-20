@@ -1,6 +1,12 @@
 """Continuous MJPEG live recognition — runs inside AI-service-HSMIBot (not a separate repo).
 
-Pi stream → latest frame → FaceEngine → Backend gallery match → ingest events.
+Two threads share one tracker:
+
+* tracking (`_loop`): latest frame → SCRFD → tracker → overlay relay + event decisions.
+  It never waits for ArcFace, so boxes keep following people.
+* recognition (`RecognitionWorker`): ArcFace R100 for tracks that need a name, matched
+  against the backend gallery, result cached on the track.
+
 Opt-in via LIVE_STREAM_ENABLED=true. FACE-04 Mission evidence stays on Backend.
 """
 from __future__ import annotations
@@ -12,38 +18,23 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import List, Optional
 
-import cv2
 import numpy as np
 import requests
 
 from .config import Settings
 from .engine import FaceEngine
-from .tracking import FaceTracker, TrackedFace
+from .identity import GalleryEntry, MatchResult  # noqa: F401  (re-exported)
+from .recognition_worker import RecognitionJob, RecognitionWorker
+from .tracking import FaceTracker, TrackView
 
 log = logging.getLogger("hsmibot.live_stream")
 _TOKEN_PROJECTION = np.random.default_rng(490).standard_normal((64, 512), dtype=np.float32)
-
-
-@dataclass(frozen=True)
-class GalleryEntry:
-    subject_kind: str
-    subject_id: int
-    display_name: str
-    vector: np.ndarray
-    valid_until: Optional[datetime] = None
-
-
-@dataclass(frozen=True)
-class MatchResult:
-    status: str
-    reason: str
-    entry: Optional[GalleryEntry]
-    similarity: Optional[float]
-    margin: Optional[float]
+# UNVERIFIED reasons that come from a real ArcFace/quality outcome. The others
+# (PENDING, EXPIRED, CONFLICT, TRACK_AMBIGUOUS...) are tracker states, never reported.
+_REPORTABLE_UNVERIFIED = frozenset({"AMBIGUOUS", "NO_USABLE_FACE"})
 
 
 class LatestFrameBuffer:
@@ -216,15 +207,36 @@ class LiveStreamWorker:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._mjpeg: Optional[MjpegClient] = None
-        self._gallery: List[GalleryEntry] = []
-        self._gallery_version = ""
+        # (entries, version) is replaced as one object so ArcFace never reads a torn pair.
+        self._gallery_state: tuple[List[GalleryEntry], str] = ([], "")
+        self._tracked_gallery_version = ""
         self._gallery_at = 0.0
         self._tracker = FaceTracker(
             settings.live_track_iou_threshold,
             settings.live_track_ttl_sec,
-            settings.live_identity_vote_window,
+            min_quality=settings.min_quality_score,
+            reverify_sec=settings.live_recognition_reverify_sec,
+            retry_sec=settings.live_recognition_retry_sec,
+            cache_ttl_sec=settings.live_recognition_cache_ttl_sec,
+            identity_gap_sec=settings.live_identity_gap_sec,
+            swap_iou=settings.live_track_swap_iou,
+        )
+        self._recognizer = RecognitionWorker(
+            self._recognize,
+            self._tracker.is_current,
+            self._release,
+            capacity=settings.live_recognition_queue_size,
+            max_age_sec=settings.live_recognition_job_max_age_sec,
         )
         self._outbound = ThreadPoolExecutor(max_workers=2, thread_name_prefix="face-outbound")
+
+    @property
+    def _gallery(self) -> List[GalleryEntry]:
+        return self._gallery_state[0]
+
+    @property
+    def _gallery_version(self) -> str:
+        return self._gallery_state[1]
 
     def start(self) -> None:
         if not self._settings.live_stream_enabled:
@@ -242,7 +254,8 @@ class LiveStreamWorker:
             self._settings.live_reconnect_sec,
         )
         self._mjpeg.start()
-        self._thread = threading.Thread(target=self._loop, name="live-recognition", daemon=True)
+        self._recognizer.start()
+        self._thread = threading.Thread(target=self._loop, name="live-tracking", daemon=True)
         self._thread.start()
         log.info(
             "Live recognition started robot=%s fps=%.2f stream=%s",
@@ -257,6 +270,7 @@ class LiveStreamWorker:
             self._mjpeg.stop()
         if self._thread is not None:
             self._thread.join(timeout=5)
+        self._recognizer.stop()
         self._outbound.shutdown(wait=False, cancel_futures=True)
 
     def _refresh_gallery(self, force: bool = False) -> None:
@@ -275,8 +289,7 @@ class LiveStreamWorker:
             )
             if resp.status_code != 200:
                 log.warning("Gallery HTTP %s", resp.status_code)
-                self._gallery = []
-                self._gallery_version = ""
+                self._gallery_state = ([], "")
                 self._gallery_at = now
                 return
             body = resp.json()
@@ -303,15 +316,13 @@ class LiveStreamWorker:
                     vector=vec,
                     valid_until=_parse_instant(item.get("validUntil")),
                 ))
-            self._gallery = parsed
-            self._gallery_version = version
+            self._gallery_state = (parsed, version)
             self._gallery_at = now
             log.info("Gallery synced version=%s entries=%d", (version or "-")[:8], len(parsed))
         except Exception as exc:  # noqa: BLE001
             log.warning("Gallery refresh failed: %s", type(exc).__name__)
             # A revoked identity must never survive indefinitely in a stale cache.
-            self._gallery = []
-            self._gallery_version = ""
+            self._gallery_state = ([], "")
             self._gallery_at = now
 
     def _ingest(
@@ -362,17 +373,18 @@ class LiveStreamWorker:
         else:
             log.info("Ingested %s (%s)", result.status, result.reason)
 
-    def _relay_tracks(self, tracked: list[TrackedFace], width: int, height: int, captured_at: str) -> None:
+    def _relay_tracks(self, tracked: list[TrackView], width: int, height: int, captured_at: str,
+                      gallery_version: str = "") -> None:
         url = (
             f"{self._settings.live_backend_url.rstrip('/')}"
             f"/api/gateway/robots/{self._settings.live_robot_id}/live-recognition/tracks"
         )
         items = []
         for item in tracked:
-            face, result = item.face, item.result
-            x1, y1, x2, y2 = [float(v) for v in face.bbox]
+            result = item.result
+            x1, y1, x2, y2 = item.bbox
             track = {
-                "trackId": item.track.track_id,
+                "trackId": item.track_id,
                 "status": result.status,
                 "reason": result.reason,
                 "displayName": result.entry.display_name if result.entry else "",
@@ -382,7 +394,7 @@ class LiveStreamWorker:
                     max(0.0, min(1.0, x1 / width)), max(0.0, min(1.0, y1 / height)),
                     max(0.0, min(1.0, x2 / width)), max(0.0, min(1.0, y2 / height)),
                 ],
-                "quality": max(0.0, min(1.0, float(face.quality))),
+                "quality": max(0.0, min(1.0, float(item.quality))),
             }
             if result.entry is not None:
                 track["subjectKind"] = result.entry.subject_kind
@@ -391,7 +403,7 @@ class LiveStreamWorker:
         payload = {
             "capturedAt": captured_at,
             "frameId": uuid.uuid4().hex,
-            "galleryVersion": self._gallery_version or "empty",
+            "galleryVersion": gallery_version or "empty",
             "modelFingerprint": self._engine.model_fingerprint,
             "tracks": items,
         }
@@ -415,7 +427,7 @@ class LiveStreamWorker:
     def _loop(self) -> None:
         assert self._mjpeg is not None
         seq = 0
-        interval = 1.0 / max(0.2, min(self._settings.live_sample_fps, 3.0))
+        interval = 1.0 / max(0.2, min(self._settings.live_sample_fps, 10.0))
         self._refresh_gallery(force=True)
         while not self._stop.is_set():
             started = time.monotonic()
@@ -425,52 +437,93 @@ class LiveStreamWorker:
                 time.sleep(0.05)
                 continue
             try:
-                faces = self._engine.extract(jpeg)
+                self._track_frame(jpeg)
             except Exception as exc:  # noqa: BLE001
-                log.warning("Extract failed: %s", type(exc).__name__)
-                _sleep_remaining(started, interval)
-                continue
-
-            fingerprint = self._engine.model_fingerprint
-            detections = []
-            for face in faces:
-                if face.quality < self._settings.min_quality_score or face.embedding is None:
-                    result = MatchResult("UNVERIFIED", "NO_USABLE_FACE", None, None, None)
-                else:
-                    result = match_gallery(
-                        face.embedding, self._gallery,
-                        self._settings.live_known_min_similarity,
-                        self._settings.live_known_min_margin,
-                        self._settings.live_unknown_max_similarity,
-                    )
-                detections.append((face, result))
-            tracked = self._tracker.update(detections, jpeg)
-            frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-            captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            if frame is not None:
-                height, width = frame.shape[:2]
-                self._outbound.submit(self._safe_relay, tracked, width, height, captured_at)
-            now = time.monotonic()
-            for item in tracked:
-                stable = self._tracker.stable_for(item.track)
-                unknown_ready = (item.result.status == "UNKNOWN"
-                    and item.track.hits >= self._settings.live_unknown_min_hits
-                    and stable >= self._settings.live_unknown_stable_sec)
-                unverified_ready = (item.result.status == "UNVERIFIED"
-                    and self._settings.live_report_unverified
-                    and stable >= self._settings.live_unverified_stable_sec)
-                if (unknown_ready or unverified_ready) and (
-                    now - item.track.last_event_at >= self._settings.live_evidence_interval_sec
-                ):
-                    item.track.last_event_at = now
-                    self._outbound.submit(
-                        self._safe_ingest, item.result, item.track.best_evidence, item.face.bbox,
-                        fingerprint, item.track.track_id, _subject_token(item.face.embedding)
-                    )
-                if unknown_ready and now - item.track.last_presence_at >= self._settings.live_presence_interval_sec:
-                    item.track.last_presence_at = now
-                    self._outbound.submit(self._safe_heartbeat, item.track.track_id, captured_at)
+                log.warning("Tracking failed: %s", type(exc).__name__)
             _sleep_remaining(started, interval)
+
+    def _track_frame(self, jpeg: bytes) -> None:
+        """Detect + track one frame. Never runs ArcFace, so it never waits for it."""
+        _, gallery_version = self._gallery_state
+        if gallery_version != self._tracked_gallery_version:
+            # Revoke, new member or model change: names cached for the old gallery are stale.
+            self._tracker.invalidate_identities()
+            self._tracked_gallery_version = gallery_version
+        frame, faces = self._engine.detect(jpeg)
+        captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        views = self._tracker.update(faces, jpeg)
+        height, width = frame.shape[:2]
+        self._outbound.submit(self._safe_relay, views, width, height, captured_at, gallery_version)
+        self._schedule_recognition(views, frame)
+        self._emit_events(views, captured_at)
+
+    def _schedule_recognition(self, views: list[TrackView], frame) -> None:
+        for view in views:
+            if view.recognition_priority is None:
+                continue
+            if not self._tracker.begin_recognition(view.track_id, view.generation):
+                continue
+            job = RecognitionJob(
+                view.track_id, view.generation, view.recognition_priority, frame, view.face, time.monotonic(),
+            )
+            if not self._recognizer.submit(job):
+                self._tracker.release_recognition(view.track_id, view.generation)
+
+    def _recognize(self, job: RecognitionJob) -> None:
+        """Runs on the ArcFace thread: embed, match the gallery, cache on the track."""
+        started = time.monotonic()
+        gallery, gallery_version = self._gallery_state
+        embedding = self._engine.embed(job.frame, job.face)
+        result = match_gallery(
+            embedding, gallery,
+            self._settings.live_known_min_similarity,
+            self._settings.live_known_min_margin,
+            self._settings.live_unknown_max_similarity,
+        )
+        if gallery_version != self._gallery_state[1]:
+            self._release(job)  # gallery changed while ArcFace ran; this answer is stale
+            return
+        applied = self._tracker.apply_recognition(
+            job.track_id, job.generation, result, _subject_token(embedding)
+        )
+        log.info(
+            "Recognized track=%s status=%s reason=%s sim=%s applied=%s in %.0fms",
+            job.track_id, result.status, result.reason, result.similarity, applied,
+            (time.monotonic() - started) * 1000,
+        )
+
+    def _release(self, job: RecognitionJob) -> None:
+        self._tracker.release_recognition(job.track_id, job.generation)
+
+    def _emit_events(self, views: list[TrackView], captured_at: str) -> None:
+        settings = self._settings
+        now = self._tracker.now()
+        fingerprint = self._engine.model_fingerprint
+        for view in views:
+            result = view.result
+            unknown_ready = (
+                result.status == "UNKNOWN"
+                and view.confirmations >= settings.live_unknown_confirm_votes
+                and view.hits >= settings.live_unknown_min_hits
+                and view.stable_sec >= settings.live_unknown_stable_sec
+            )
+            unverified_ready = (
+                result.status == "UNVERIFIED"
+                and result.reason in _REPORTABLE_UNVERIFIED
+                and settings.live_report_unverified
+                and view.stable_sec >= settings.live_unverified_stable_sec
+            )
+            if (unknown_ready or unverified_ready) and (
+                now - view.last_event_at >= settings.live_evidence_interval_sec
+            ):
+                self._tracker.mark_event(view.track_id)
+                self._outbound.submit(
+                    self._safe_ingest, result, view.best_evidence, list(view.face.bbox),
+                    fingerprint, view.track_id, view.subject_token,
+                )
+            if unknown_ready and now - view.last_presence_at >= settings.live_presence_interval_sec:
+                self._tracker.mark_presence(view.track_id)
+                self._outbound.submit(self._safe_heartbeat, view.track_id, captured_at)
 
     def _safe_ingest(
         self, result: MatchResult, evidence, bbox, fingerprint: str,
@@ -481,9 +534,9 @@ class LiveStreamWorker:
         except Exception as exc:  # noqa: BLE001
             log.warning("Ingest failed: %s", type(exc).__name__)
 
-    def _safe_relay(self, tracked, width: int, height: int, captured_at: str) -> None:
+    def _safe_relay(self, tracked, width: int, height: int, captured_at: str, gallery_version: str = "") -> None:
         try:
-            self._relay_tracks(tracked, width, height, captured_at)
+            self._relay_tracks(tracked, width, height, captured_at, gallery_version)
         except Exception as exc:  # noqa: BLE001
             log.warning("Track relay failed: %s", type(exc).__name__)
 
