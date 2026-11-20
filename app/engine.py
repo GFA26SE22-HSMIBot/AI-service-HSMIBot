@@ -48,15 +48,31 @@ class FaceEngine:
             allowed_modules=["detection", "recognition"],
             providers=self.settings.provider_list,
         )
-        candidate.prepare(ctx_id=0, det_size=(640, 640))
+        candidate.prepare(ctx_id=0, det_size=(self.settings.det_size, self.settings.det_size))
         # FaceAnalysis scans the entire pack. Reject an ambiguous pack selecting
         # different weights from the files whose hashes identify our embeddings.
         for task, expected in zip(("detection", "recognition"), model_files):
             selected = getattr(candidate.models.get(task), "model_file", None)
             if selected is None or Path(selected).resolve() != expected.resolve():
                 raise RuntimeError(f"loaded {task} weights do not match configured model file")
+        if self.settings.onnx_intra_op_threads > 0:
+            self._limit_threads(candidate)
         self.model_fingerprint = hashlib.sha256("|".join(hashes).encode()).hexdigest()
         self.app = candidate
+
+    def _limit_threads(self, candidate) -> None:
+        # insightface 0.7.3 forwards only providers to its sessions, so thread
+        # limits require recreating them from the same verified weight files.
+        import onnxruntime
+
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = self.settings.onnx_intra_op_threads
+        options.inter_op_num_threads = 1
+        for task in ("detection", "recognition"):
+            model = candidate.models[task]
+            model.session = onnxruntime.InferenceSession(
+                model.model_file, sess_options=options, providers=self.settings.provider_list
+            )
 
     @property
     def loaded(self) -> bool:
