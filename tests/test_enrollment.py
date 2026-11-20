@@ -66,6 +66,32 @@ def test_complete_registration_returns_be_compatible_model_and_five_vectors(serv
         assert values.shape == (512,) and np.linalg.norm(values) == 1
 
 
+def test_visitor_single_photo_returns_one_vector(service):
+    client, engine, payload = service
+    response = send(client, {'images': payload['images'][:1]})
+    assert response.status_code == 200
+    body = response.json()
+    assert body['ok'] is True and engine.calls == 1
+    assert len(body['embeddings']) == 1
+    values = np.frombuffer(base64.b64decode(body['embeddings'][0]), dtype='<f4')
+    assert values.shape == (512,) and np.linalg.norm(values) == 1
+
+
+def test_single_photo_must_still_pass_the_photo_rules(service):
+    client, engine, payload = service
+    engine.results[0][0].landmarks = face(0.4).landmarks
+    body = send(client, {'images': payload['images'][:1]}).json()
+    assert body['ok'] is False and body['slot'] == 1 and body['code'] == 'FACE_NOT_FRONTAL'
+
+
+@pytest.mark.parametrize('count', [2, 3, 4, 6])
+def test_only_one_or_five_photos_are_accepted(service, count):
+    client, engine, payload = service
+    response = send(client, {'images': (payload['images'] * 2)[:count]})
+    assert response.status_code == 400 and response.json()['code'] == 'FACE_ENROLLMENT_COUNT'
+    assert engine.calls == 0
+
+
 @pytest.mark.parametrize('fault,slot,code', [
     ('no_face', 2, 'FACE_COUNT_INVALID'), ('multiple', 2, 'FACE_COUNT_INVALID'),
     ('score', 2, 'FACE_DET_SCORE_LOW'), ('quality', 2, 'FACE_BLURRY'),
