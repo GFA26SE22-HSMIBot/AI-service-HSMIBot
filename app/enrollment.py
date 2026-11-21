@@ -16,7 +16,7 @@ class EnrollmentRejected(ValueError):
                      "message": f"Ảnh {slot}: {reason}" if slot else reason}
 
 
-def embedding_for_slot(data: bytes, faces, slot, settings):
+def embedding_for_slot(data: bytes, faces, slot, settings, set_size: int = 5):
     """Return (vector|None, digest). Skip/relaxed mode never rejects; missing face → None (NO_FACE)."""
     digest = hashlib.sha256(data or b"").digest()
     if getattr(settings, "enrollment_relaxed", False) or getattr(settings, "enrollment_skip_validation", False):
@@ -31,10 +31,17 @@ def embedding_for_slot(data: bytes, faces, slot, settings):
                     return (values / norm).astype(np.float32), digest
         log.warning("enrollment_skip: slot=%s no usable face; NO_FACE (no seeded vector)", slot)
         return None, digest
-    return validate_photo(data, faces, slot, settings)
+    return validate_photo(data, faces, slot, settings, set_size=set_size)
 
 
-def validate_photo(data, faces, slot, settings):
+def _angle_slots(set_size: int) -> tuple[int | None, int | None]:
+    """Return (left_slot, right_slot) for the enrollment set size."""
+    if set_size == 3:
+        return 2, 3  # visitor: front / left / right
+    return 4, 5      # member: slots 4–5 are the required yaw pair
+
+
+def validate_photo(data, faces, slot, settings, set_size: int = 5):
     if len(faces) != 1:
         raise EnrollmentRejected("FACE_COUNT_INVALID", slot, "Cần đúng một khuôn mặt rõ ràng.")
     face = faces[0]
@@ -53,13 +60,14 @@ def validate_photo(data, faces, slot, settings):
         raise EnrollmentRejected("FACE_LANDMARKS_INVALID", slot, "Điểm mắt không hợp lệ.")
     signed_offset = float(np.dot(points[2] - (points[0] + points[1]) / 2, eyes / distance) / distance)
     offset = abs(signed_offset)
+    left_slot, right_slot = _angle_slots(set_size)
     if slot == 1 and offset > 0.18:
         raise EnrollmentRejected("FACE_NOT_FRONTAL", slot, "Ảnh gốc phải chính diện, nhìn thẳng.")
-    if slot in (4, 5) and not 0.10 <= offset <= 0.65:
+    if slot in (left_slot, right_slot) and not 0.10 <= offset <= 0.65:
         raise EnrollmentRejected("FACE_ANGLE_MISSING", slot, "Cần ảnh nghiêng nhẹ sang trái hoặc phải.")
-    if slot == 4 and signed_offset <= 0:
+    if slot == left_slot and signed_offset <= 0:
         raise EnrollmentRejected("FACE_ANGLE_MISSING", slot, "Cần ảnh nghiêng theo hướng trái đã chỉ dẫn.")
-    if slot == 5 and signed_offset >= 0:
+    if slot == right_slot and signed_offset >= 0:
         raise EnrollmentRejected("FACE_ANGLE_MISSING", slot, "Cần ảnh nghiêng theo hướng phải đã chỉ dẫn.")
     values = np.asarray(face.embedding, dtype=np.float32)
     if values.shape != (512,) or not np.isfinite(values).all() or not 0.99 <= np.linalg.norm(values) <= 1.01:

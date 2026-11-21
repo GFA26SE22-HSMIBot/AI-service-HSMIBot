@@ -137,4 +137,4 @@ def test_enrollment_set_sizes_unchanged_by_profile():
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "ENROLLMENT_SET_SIZES":
                     sizes = ast.literal_eval(node.value)
-    assert sizes == (1, 5)
+    assert sizes == (3, 5)
