@@ -21,8 +21,8 @@ from .security import service_token_dependency
 
 logger = logging.getLogger(__name__)
 
-# Photos per enrollment request: 1 for a visitor, 5 for a household member.
-ENROLLMENT_SET_SIZES = (1, 5)
+# Photos per enrollment request: 3 for a visitor (front/left/right), 5 for a household member.
+ENROLLMENT_SET_SIZES = (3, 5)
 
 
 def build_app(settings: Settings | None = None) -> FastAPI:
@@ -136,7 +136,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         try:
             payload = json.loads(body)
             images = payload.get("images") if isinstance(payload, dict) else None
-            # A visitor is enrolled from one photo, a household member from the full set of five.
+            # A visitor is enrolled from three photos; a household member from the full set of five.
             if not isinstance(images, list) or len(images) not in ENROLLMENT_SET_SIZES:
                 if skip:
                     logger.warning("enrollment_skip: pad/truncate images to 5 (got %s)",
@@ -145,9 +145,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     while len(images) < 5:
                         images.append("")
                 else:
-                    raise EnrollmentRejected("FACE_ENROLLMENT_COUNT", 0, "Cần 1 ảnh (visitor) hoặc đúng 5 ảnh (thành viên).")
+                    raise EnrollmentRejected(
+                        "FACE_ENROLLMENT_COUNT", 0,
+                        "Cần đúng 3 ảnh (visitor: chính diện, trái, phải) hoặc 5 ảnh (thành viên).",
+                    )
             encoded, seen = [], set()
             fingerprint = model_fingerprint()
+            set_size = len(images)
             for slot, value in enumerate(images, 1):
                 data = b""
                 try:
@@ -176,7 +180,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     if not skip:
                         raise EnrollmentRejected("FACE_IMAGE_INVALID", slot, "Không đọc được ảnh.") from None
                     faces = []
-                vector, digest = embedding_for_slot(data, faces, slot, settings)
+                vector, digest = embedding_for_slot(data, faces, slot, settings, set_size=set_size)
                 if not skip:
                     if vector is None:
                         raise EnrollmentRejected("FACE_COUNT_INVALID", slot, "Cần đúng một khuôn mặt rõ ràng.")

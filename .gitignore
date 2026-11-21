@@ -1,4 +1,5 @@
 .env
+.venv/
 models/*
 !models/.gitkeep
 __pycache__/

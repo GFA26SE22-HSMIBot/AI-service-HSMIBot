@@ -66,26 +66,36 @@ def test_complete_registration_returns_be_compatible_model_and_five_vectors(serv
         assert values.shape == (512,) and np.linalg.norm(values) == 1
 
 
-def test_visitor_single_photo_returns_one_vector(service):
+def test_visitor_three_photos_returns_three_vectors(service):
     client, engine, payload = service
-    response = send(client, {'images': payload['images'][:1]})
+    # front / left / right — reuse member yaw fixtures for slots 4/5 landmarks.
+    engine.results = [[face(0)], [face(0.3)], [face(-0.3)]]
+    response = send(client, {'images': payload['images'][:3]})
     assert response.status_code == 200
     body = response.json()
-    assert body['ok'] is True and engine.calls == 1
-    assert len(body['embeddings']) == 1
-    values = np.frombuffer(base64.b64decode(body['embeddings'][0]), dtype='<f4')
-    assert values.shape == (512,) and np.linalg.norm(values) == 1
+    assert body['ok'] is True and engine.calls == 3
+    assert len(body['embeddings']) == 3
+    for encoded in body['embeddings']:
+        values = np.frombuffer(base64.b64decode(encoded), dtype='<f4')
+        assert values.shape == (512,) and np.linalg.norm(values) == 1
 
 
-def test_single_photo_must_still_pass_the_photo_rules(service):
+def test_visitor_front_photo_must_still_pass_frontal_rule(service):
     client, engine, payload = service
-    engine.results[0][0].landmarks = face(0.4).landmarks
-    body = send(client, {'images': payload['images'][:1]}).json()
+    engine.results = [[face(0.4)], [face(0.3)], [face(-0.3)]]
+    body = send(client, {'images': payload['images'][:3]}).json()
     assert body['ok'] is False and body['slot'] == 1 and body['code'] == 'FACE_NOT_FRONTAL'
 
 
-@pytest.mark.parametrize('count', [2, 3, 4, 6])
-def test_only_one_or_five_photos_are_accepted(service, count):
+def test_visitor_requires_left_and_right_yaw(service):
+    client, engine, payload = service
+    engine.results = [[face(0)], [face()], [face(-0.3)]]  # slot 2 missing yaw
+    body = send(client, {'images': payload['images'][:3]}).json()
+    assert body['ok'] is False and body['slot'] == 2 and body['code'] == 'FACE_ANGLE_MISSING'
+
+
+@pytest.mark.parametrize('count', [1, 2, 4, 6])
+def test_only_three_or_five_photos_are_accepted(service, count):
     client, engine, payload = service
     response = send(client, {'images': (payload['images'] * 2)[:count]})
     assert response.status_code == 400 and response.json()['code'] == 'FACE_ENROLLMENT_COUNT'
