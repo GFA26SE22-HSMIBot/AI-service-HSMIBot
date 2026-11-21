@@ -1,7 +1,11 @@
 from functools import lru_cache
 import hashlib
+from typing import Any
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .recognizer_profiles import PROFILES, get_profile
 
 
 class Settings(BaseSettings):
@@ -10,6 +14,9 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8100
     service_token: str = "change-me"
+    # Named pack: arcface_r100 | mobilefacenet_w600k. When set, fills model paths and
+    # the matching threshold band. Leave empty to use the explicit fields below (R100 default).
+    recognizer_profile: str = ""
     # InsightFace antelopev2 pairs SCRFD-10G-KPS with ArcFace R100/Glint360K.
     # Keep component names and filenames explicit so model selection is visible
     # in diagnostics and the loader is not tied to one model pack.
@@ -103,6 +110,36 @@ class Settings(BaseSettings):
     live_unverified_stable_sec: float = 10.0
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_recognizer_profile(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        key = str(data.get("recognizer_profile") or "").strip()
+        if not key:
+            return data
+        if key not in PROFILES:
+            known = ", ".join(sorted(PROFILES))
+            raise ValueError(f"RECOGNIZER_PROFILE={key!r} is unknown; choose one of: {known}")
+        profile = get_profile(key)
+        # Paths and version always come from the profile so the ONNX pack cannot drift.
+        data["model_name"] = profile.model_name
+        data["detector_model"] = profile.detector_model
+        data["recognizer_model"] = profile.recognizer_model
+        data["detector_filename"] = profile.detector_filename
+        data["recognizer_filename"] = profile.recognizer_filename
+        data["face_model_version"] = profile.face_model_version
+        # Profile owns the threshold band so R100 values in .env cannot leak onto MobileFaceNet.
+        # Retune by editing recognizer_profiles.py or clearing RECOGNIZER_PROFILE and setting fields by hand.
+        data["match_threshold"] = profile.match_threshold
+        data["uncertain_threshold"] = profile.uncertain_threshold
+        data["live_known_min_similarity"] = profile.live_known_min_similarity
+        data["live_known_min_margin"] = profile.live_known_min_margin
+        data["live_unknown_max_similarity"] = profile.live_unknown_max_similarity
+        # Static fingerprint must not survive a profile switch.
+        data["model_fingerprint"] = ""
+        return data
 
     @property
     def max_image_bytes(self) -> int:
