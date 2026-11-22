@@ -31,12 +31,23 @@ class FireSmokeEngine:
         self.input_name = ""
         self.labels = self.default_labels
 
-    def load(self) -> None:
-        model_path = Path(self.settings.fire_model_root) / "models" / self.settings.fire_model_name / self.settings.fire_model_filename
+    def load(self, model_filename: str | None = None) -> None:
+        filename = model_filename or self.settings.fire_model_filename
+        model_path = Path(self.settings.fire_model_root) / "models" / self.settings.fire_model_name / filename
         if not model_path.is_file():
             raise FileNotFoundError(f"fire model is missing: {model_path}")
-        self.session = ort.InferenceSession(str(model_path), providers=self.settings.provider_list)
+        options = ort.SessionOptions()
+        threads = max(0, int(self.settings.fire_onnx_threads))
+        if threads > 0:
+            options.intra_op_num_threads = threads
+            options.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(
+            str(model_path),
+            sess_options=options,
+            providers=self.settings.provider_list,
+        )
         self.input_name = self.session.get_inputs()[0].name
+        self.model_path = str(model_path)
         metadata = self.session.get_modelmeta().custom_metadata_map
         self.labels = self._read_labels(metadata.get("names"))
         if self.settings.fire_debug:
@@ -46,14 +57,21 @@ class FireSmokeEngine:
     def loaded(self) -> bool:
         return self.session is not None
 
-    def detect(self, image: bytes) -> tuple[list[FireDetection], tuple[int, int]]:
+    def detect(self, image: bytes, input_size: int | None = None) -> tuple[list[FireDetection], tuple[int, int]]:
         if not self.loaded:
             raise RuntimeError("fire model is not ready")
         frame = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             raise ValueError("image is not a valid JPEG/PNG/WebP image")
+        return self.detect_frame(frame, input_size=input_size)
+
+    def detect_frame(self, frame: np.ndarray, input_size: int | None = None) -> tuple[list[FireDetection], tuple[int, int]]:
+        if not self.loaded:
+            raise RuntimeError("fire model is not ready")
+        if frame is None or frame.size == 0:
+            raise ValueError("image frame is empty")
         height, width = frame.shape[:2]
-        blob, scale, pad_x, pad_y = self._preprocess(frame)
+        blob, scale, pad_x, pad_y = self._preprocess(frame, input_size=input_size)
         raw = self.session.run(None, {self.input_name: blob})[0]
         if self.settings.fire_debug:
             logger.debug("fire model output shape: %s", np.asarray(raw).shape)
@@ -132,8 +150,10 @@ class FireSmokeEngine:
             logger.warning("unable to parse fire model class names; using defaults")
             return cls.default_labels
 
-    def _preprocess(self, frame: np.ndarray) -> tuple[np.ndarray, float, int, int]:
-        size = self.settings.fire_input_size
+    def _preprocess(self, frame: np.ndarray, input_size: int | None = None) -> tuple[np.ndarray, float, int, int]:
+        size = int(input_size or self.settings.fire_input_size)
+        if size < 160 or size > 1280:
+            raise ValueError(f"fire input_size out of range: {size}")
         height, width = frame.shape[:2]
         scale = min(size / width, size / height)
         resized = cv2.resize(frame, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_LINEAR)

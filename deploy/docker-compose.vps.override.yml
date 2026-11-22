@@ -2,9 +2,19 @@ services:
   face-ai:
     volumes:
       - ./app:/app/app:ro
+      # Static ffmpeg (libx264) so fire evidence MP4 plays in browsers.
+      - ./bin:/app/bin:ro
     environment:
       LIVE_GALLERY_REFRESH_SEC: "10"
       LIVE_STREAM_ENABLED: "true"
+      LIVE_FIRE_ENABLED: "true"
+      LIVE_FIRE_FPS: "1"
+      LIVE_FIRE_INPUT_SIZE: "320"
+      LIVE_FIRE_MODEL_FILENAME: "fire_smoke_yolov8n_320.onnx"
+      LIVE_FIRE_CONFIRM_HITS: "2"
+      LIVE_FIRE_EVIDENCE_INTERVAL_SEC: "60"
+      FIRE_ONNX_THREADS: "1"
+      FIRE_EVIDENCE_FFMPEG: "/app/bin/ffmpeg"
       ENROLLMENT_SKIP_VALIDATION: "false"
       ENROLLMENT_RELAXED: "false"
       LIVE_BACKEND_URL: "http://hsmibot-be:8080"
