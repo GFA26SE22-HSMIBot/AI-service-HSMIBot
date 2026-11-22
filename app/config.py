@@ -68,7 +68,22 @@ class Settings(BaseSettings):
     fire_confidence_threshold: float = 0.35
     fire_iou_threshold: float = 0.45
     fire_input_size: int = 640
+    # Cap ONNX threads for the fire session so it cannot starve SCRFD/MobileFaceNet.
+    fire_onnx_threads: int = 1
     fire_debug: bool = False
+    # Live fire/smoke on the shared MJPEG buffer (same stream as face; never opens a second).
+    live_fire_enabled: bool = False
+    live_fire_fps: float = 1.0
+    live_fire_input_size: int = 320
+    # Empty = reuse fire_model_filename. Prefer the imgsz=320 export for live CPU budget.
+    live_fire_model_filename: str = "fire_smoke_yolov8n_320.onnx"
+    live_fire_confirm_hits: int = 2
+    live_fire_evidence_interval_sec: float = 60.0
+    # Ring buffer for ~10s MP4 evidence (independent of YOLO fps).
+    live_fire_evidence_fps: float = 5.0
+    live_fire_evidence_seconds: float = 10.0
+    # Comma-separated YOLO labels that raise FIRE_DETECTED (sensor smoke stays separate).
+    live_fire_alert_labels: str = "fire"
     # Continuous live-camera recognition (MJPEG → this process → Backend). Opt-in.
     live_stream_enabled: bool = False
     live_stream_url: str = ""

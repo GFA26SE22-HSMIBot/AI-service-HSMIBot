@@ -14,6 +14,7 @@ from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
 from .enrollment import EnrollmentRejected, embedding_for_slot
 from .fire import FireSmokeEngine
+from .live_fire import FireLiveWorker
 from .live_stream import LiveStreamWorker
 from .rgbd import assess_modalities, decode_depth, decode_ir
 from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
@@ -48,14 +49,38 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 logger.info("fire model loaded: %s", settings.fire_model_version)
             except Exception:
                 logger.exception("fire model failed to load; face service remains available")
+        # Separate ONNX session for live (typically imgsz=320) so /v1/fire/analyze can keep 640.
+        app.state.live_fire_engine = FireSmokeEngine(settings)
+        if settings.live_fire_enabled:
+            live_name = (settings.live_fire_model_filename or "").strip() or settings.fire_model_filename
+            try:
+                app.state.live_fire_engine.load(model_filename=live_name)
+                logger.info(
+                    "live fire model loaded: %s input=%d",
+                    live_name, settings.live_fire_input_size,
+                )
+            except Exception:
+                logger.exception("live fire model failed to load; face service remains available")
         app.state.inference_semaphore = asyncio.Semaphore(settings.max_concurrent_inferences)
         live = LiveStreamWorker(settings, app.state.engine)
         app.state.live_worker = live
         live.start()
+        fire_live = None
+        if settings.live_fire_enabled and app.state.live_fire_engine.loaded:
+            buffer = live.frame_buffer
+            if buffer is None:
+                logger.error("Live fire enabled but MJPEG buffer is unavailable (is LIVE_STREAM_ENABLED?)")
+            else:
+                fire_live = FireLiveWorker(settings, app.state.live_fire_engine, buffer)
+                fire_live.start()
+        app.state.fire_live_worker = fire_live
         try:
             yield
         finally:
+            if fire_live is not None:
+                fire_live.stop()
             live.stop()
+            live.stop_stream()
 
     app = FastAPI(title="HSMIBot Face AI", version="1.0.0", lifespan=lifespan)
     app.state.settings = settings

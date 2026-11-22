@@ -240,6 +240,11 @@ class LiveStreamWorker:
     def _gallery_version(self) -> str:
         return self._gallery_state[1]
 
+    @property
+    def frame_buffer(self) -> Optional[LatestFrameBuffer]:
+        """Shared MJPEG latest-frame buffer for sibling workers (e.g. live fire)."""
+        return self._mjpeg.buffer if self._mjpeg is not None else None
+
     def start(self) -> None:
         if not self._settings.live_stream_enabled:
             log.info("Live stream recognition off (LIVE_STREAM_ENABLED=false)")
@@ -268,12 +273,17 @@ class LiveStreamWorker:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._mjpeg is not None:
-            self._mjpeg.stop()
         if self._thread is not None:
             self._thread.join(timeout=5)
         self._recognizer.stop()
         self._outbound.shutdown(wait=False, cancel_futures=True)
+        # MJPEG stop is owned by the lifespan after fire (and face) workers join,
+        # so siblings can drain the shared buffer first. Call stop_stream() there.
+
+    def stop_stream(self) -> None:
+        if self._mjpeg is not None:
+            self._mjpeg.stop()
+            self._mjpeg = None
 
     def _refresh_gallery(self, force: bool = False) -> None:
         now = time.monotonic()
