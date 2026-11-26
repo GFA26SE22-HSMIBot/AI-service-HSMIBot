@@ -91,7 +91,8 @@ def test_visitor_requires_left_and_right_yaw(service):
     client, engine, payload = service
     engine.results = [[face(0)], [face()], [face(-0.3)]]  # slot 2 missing yaw
     body = send(client, {'images': payload['images'][:3]}).json()
-    assert body['ok'] is False and body['slot'] == 2 and body['code'] == 'FACE_ANGLE_MISSING'
+    assert body['ok'] is False and body['slot'] == 2
+    assert body['code'] in {'FACE_ANGLE_TOO_SMALL', 'FACE_ANGLE_MISSING'}
 
 
 @pytest.mark.parametrize('count', [1, 2, 4, 6])
@@ -106,7 +107,10 @@ def test_only_three_or_five_photos_are_accepted(service, count):
     ('no_face', 2, 'FACE_COUNT_INVALID'), ('multiple', 2, 'FACE_COUNT_INVALID'),
     ('score', 2, 'FACE_DET_SCORE_LOW'), ('quality', 2, 'FACE_BLURRY'),
     ('landmarks', 1, 'FACE_LANDMARKS_INVALID'), ('frontal', 1, 'FACE_NOT_FRONTAL'),
-    ('angle', 4, 'FACE_ANGLE_MISSING'), ('identity', 2, 'FACE_IDENTITY_MISMATCH'),
+    ('angle_small', 4, 'FACE_ANGLE_TOO_SMALL'),
+    ('angle_wrong', 4, 'FACE_ANGLE_WRONG_SIDE'),
+    ('angle_large', 4, 'FACE_ANGLE_TOO_LARGE'),
+    ('identity', 2, 'FACE_IDENTITY_MISMATCH'),
     ('embedding', 2, 'FACE_EMBEDDING_INVALID'), ('duplicate', 2, 'FACE_DUPLICATE'),
     ('base64', 2, 'FACE_IMAGE_INVALID'),
 ])
@@ -119,7 +123,9 @@ def test_invalid_photo_rejects_entire_set_with_slot_and_no_embeddings(service, f
     elif fault == 'quality': target.quality = 0
     elif fault == 'landmarks': target.landmarks = None
     elif fault == 'frontal': target.landmarks = face(0.4).landmarks
-    elif fault == 'angle': target.landmarks = face().landmarks
+    elif fault == 'angle_small': target.landmarks = face(0.0).landmarks
+    elif fault == 'angle_wrong': target.landmarks = face(-0.3).landmarks
+    elif fault == 'angle_large': target.landmarks = face(0.95).landmarks
     elif fault == 'identity': target.embedding = np.roll(target.embedding, 1)
     elif fault == 'embedding': target.embedding[0] = float('nan')
     elif fault == 'duplicate': payload['images'][1] = payload['images'][0]

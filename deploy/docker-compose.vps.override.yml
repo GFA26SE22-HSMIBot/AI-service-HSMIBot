@@ -1,20 +1,50 @@
 services:
   face-ai:
+    # Keep resource caps here too so compose merge never silently drops them.
+    mem_limit: 2g
+    cpus: 3.0
     volumes:
       - ./app:/app/app:ro
       # Static ffmpeg (libx264) so fire evidence MP4 plays in browsers.
       - ./bin:/app/bin:ro
     environment:
+      # Stationary production (2026-11-24+). Overrides .env so stale keys cannot win.
+      # Rollback: see docs/production-far-range-rollback.md
+      MIN_FACE_SIZE: "24"
+      MIN_RECOGNITION_SIZE: "32"
+      MIN_QUALITY_SCORE: "0.30"
+      DET_SIZE: "640"
       LIVE_GALLERY_REFRESH_SEC: "10"
       LIVE_STREAM_ENABLED: "true"
+      LIVE_REPORT_UNVERIFIED: "false"
+      LIVE_RECOGNITION_JOB_MAX_AGE_SEC: "5"
       LIVE_FIRE_ENABLED: "true"
-      LIVE_FIRE_FPS: "1"
-      LIVE_FIRE_INPUT_SIZE: "320"
-      LIVE_FIRE_MODEL_FILENAME: "fire_smoke_yolov8n_320.onnx"
-      LIVE_FIRE_CONFIRM_HITS: "2"
+      # P2 FPS budget experiment (was 1); roll back if VPS CPU saturates.
+      LIVE_FIRE_FPS: "2"
+      LIVE_SAMPLE_FPS: "2"
+      LIVE_IDLE_FPS: "1"
+      LIVE_FIRE_INPUT_SIZE: "640"
+      LIVE_FIRE_MODEL_FILENAME: "fire_smoke_yolov8n.onnx"
+      LIVE_FIRE_CONFIDENCE_THRESHOLD: "0.1"
+      LIVE_FIRE_CONFIRM_HITS: "3"
+      LIVE_FIRE_FIRE_CONFIRM_HITS: "1"
+      LIVE_FIRE_SMOKE_CONFIRM_HITS: "3"
+      LIVE_FIRE_CONFIRM_WINDOW_FRAMES: "5"
+      LIVE_FIRE_CONFIRM_WINDOW_SEC: "5"
+      LIVE_FIRE_ALERT_LABELS: "fire,smoke"
+      LIVE_FIRE_JPEG_FIRST: "true"
+      LIVE_FIRE_ASYNC_MP4: "true"
+      # Production stays letterbox until native bench passes (see staging override).
+      LIVE_FIRE_INPUT_MODE: "letterbox"
+      LIVE_FIRE_NATIVE_PIPELINE: "false"
       LIVE_FIRE_EVIDENCE_INTERVAL_SEC: "60"
+      LIVE_FIRE_EVIDENCE_MAX_EDGE: "0"
+      LIVE_UNKNOWN_CONFIRM_VOTES: "1"
+      LIVE_UNKNOWN_MIN_HITS: "1"
+      LIVE_UNKNOWN_STABLE_SEC: "0"
       FIRE_ONNX_THREADS: "1"
       FIRE_EVIDENCE_FFMPEG: "/app/bin/ffmpeg"
       ENROLLMENT_SKIP_VALIDATION: "false"
       ENROLLMENT_RELAXED: "false"
-      LIVE_BACKEND_URL: "http://hsmibot-be:8080"
+      # Host-published BE (face-ai may not resolve compose DNS hsmibot-be).
+      LIVE_BACKEND_URL: "http://172.17.0.1:8080"

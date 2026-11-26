@@ -18,7 +18,8 @@ services:
       - ALL
     pids_limit: 128
     mem_limit: 2g
-    cpus: 2.0
+    # VPS has 5 cores; 3 leaves headroom for BE/FE/broker. Persist across recreate.
+    cpus: 3.0
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/ready')"]
       interval: 30s

@@ -1,0 +1,88 @@
+=== POST fire benchmark 2026-11-22T08:20:06Z ===
+NAME                         CPU %     MEM USAGE / LIMIT     MEM %
+hsmibot-be                   68.91%    796MiB / 5.809GiB     13.38%
+hsmibot-frontend             0.39%     5.621MiB / 5.809GiB   0.09%
+hsmibot-face-ai-face-ai-1    149.48%   267.2MiB / 2GiB       13.05%
+hsmibot-c6-broker-broker-1   8.91%     5.594MiB / 256MiB     2.19%
+VmRSS:	  340836 kB
+Threads:	22
+=== AI fire/face logs ===
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+=== BE fire/media ===
+=== reachability ===
+b'{"status":"UP"}'
+{"data":{"acceptedTracks":0,"relayedAt":"2026-11-22T08:20:11.333325700Z"}}
+hsmibot-frontend Up 2 minutes (healthy)
+STATUS 200
+{"data":{"eventId":3,"duplicate":false,"label":"fire","alertId":316}}
+ live_fire_event_id | label | confidence | alert_id | media_id 
+--------------------+-------+------------+----------+----------
+                  3 | fire  |       0.88 |      316 |      145
+                  2 | fire  |       0.88 |          |      135
+                  1 | fire  |       0.88 |          |      122
+(3 rows)
+
+ alert_id |  alert_type   | severity |     title      |   cooldown_key   | media_id 
+----------+---------------+----------+----------------+------------------+----------
+      316 | FIRE_DETECTED | CRITICAL | Phát hiện cháy | live-fire:9:fire |      145
+(1 row)
+
+hsmibot-be CPU=113.89% MEM=839.6MiB / 5.809GiB
+hsmibot-face-ai-face-ai-1 CPU=153.33% MEM=250.2MiB / 2GiB
+hsmibot-frontend CPU=0.00% MEM=5.602MiB / 5.809GiB
+hsmibot-c6-broker-broker-1 CPU=0.20% MEM=5.594MiB / 256MiB
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+Fire track relay failed: ConnectionError
+ Container hsmibot-face-ai-face-ai-1  Recreate
+ Container hsmibot-face-ai-face-ai-1  Recreated
+ Container hsmibot-face-ai-face-ai-1  Starting
+ Container hsmibot-face-ai-face-ai-1  Started
+{"status":"READY","modelVersion":"insightface-antelopev2-scrfd_10g_kps-mobilefacenet_w600k"}
+=== fire/face activity ===
+200 {"data":{"acceptedTracks":0,"relayedAt":"2026-11-22T08:39:04.010934316Z"}}
+=== final stats ===
+NAME                         CPU %     MEM USAGE / LIMIT
+hsmibot-face-ai-face-ai-1    163.70%   248MiB / 2GiB
+hsmibot-be                   31.65%    898.8MiB / 5.809GiB
+hsmibot-frontend             0.00%     5.605MiB / 5.809GiB
+hsmibot-c6-broker-broker-1   0.18%     5.594MiB / 256MiB
+NAMES                        STATUS                    IMAGE
+hsmibot-face-ai-face-ai-1    Up 46 seconds (healthy)   hsmibot-face-ai-face-ai
+hsmibot-be                   Up 3 minutes              hsmibot-be:fire-candidate
+hsmibot-frontend             Up 21 minutes (healthy)   hsmibot-frontend:latest
+hsmibot-c6-broker-broker-1   Up 5 hours (healthy)      eclipse-mosquitto:2.1.2-alpine

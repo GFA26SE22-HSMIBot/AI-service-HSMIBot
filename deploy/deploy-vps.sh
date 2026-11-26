@@ -51,8 +51,9 @@ REQUEST_TIMEOUT_SECONDS=10
 MAX_CONCURRENT_INFERENCES=2
 MATCH_THRESHOLD=0.42
 UNCERTAIN_THRESHOLD=0.34
-MIN_FACE_SIZE=40
-MIN_QUALITY_SCORE=0.35
+MIN_FACE_SIZE=24
+MIN_QUALITY_SCORE=0.25
+DET_SIZE=640
 LOG_LEVEL=INFO
 FIRE_ENABLED=true
 FIRE_MODEL_ROOT=/app
@@ -76,6 +77,17 @@ LIVE_REPORT_UNVERIFIED=false
 LIVE_KNOWN_MIN_SIMILARITY=0.45
 LIVE_KNOWN_MIN_MARGIN=0.08
 LIVE_UNKNOWN_MAX_SIMILARITY=0.25
+LIVE_FIRE_ENABLED=false
+LIVE_FIRE_FPS=1
+LIVE_FIRE_INPUT_SIZE=640
+LIVE_FIRE_MODEL_FILENAME=fire_smoke_yolov8n.onnx
+LIVE_FIRE_CONFIDENCE_THRESHOLD=0.1
+LIVE_FIRE_CONFIRM_HITS=3
+LIVE_FIRE_FIRE_CONFIRM_HITS=1
+LIVE_FIRE_SMOKE_CONFIRM_HITS=3
+LIVE_UNKNOWN_CONFIRM_VOTES=1
+LIVE_FIRE_EVIDENCE_INTERVAL_SEC=60
+LIVE_FIRE_ALERT_LABELS=fire,smoke
 EOF
   echo "Created $DIR/.env (SERVICE_TOKEN generated; LIVE_STREAM_ENABLED=false)"
 fi
@@ -84,10 +96,11 @@ fi
 docker rm -f hsmibot-vision-worker 2>/dev/null || true
 docker rmi hsmibot-vision-worker:latest 2>/dev/null || true
 
-docker compose -p hsmibot-face-ai -f docker-compose.yml build
-docker compose -p hsmibot-face-ai -f docker-compose.yml up -d --force-recreate
+COMPOSE=(docker compose -p hsmibot-face-ai -f docker-compose.yml -f deploy/docker-compose.vps.override.yml)
+"${COMPOSE[@]}" build
+"${COMPOSE[@]}" up -d --force-recreate
 sleep 5
-docker compose -p hsmibot-face-ai -f docker-compose.yml ps
+"${COMPOSE[@]}" ps
 curl -fsS --max-time 5 http://127.0.0.1:8100/health || true
 echo
 # Ready may take until model load finishes.
@@ -96,11 +109,12 @@ for i in $(seq 1 36); do
     echo "READY ok"
     curl -fsS http://127.0.0.1:8100/ready
     echo
+    docker inspect hsmibot-face-ai-face-ai-1 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(LIVE_FIRE_CONFIDENCE|LIVE_FIRE_CONFIRM|LIVE_FIRE_INPUT|MIN_FACE|MIN_RECOGNITION)=' || true
     exit 0
   fi
   sleep 5
 done
 echo "WARN: /ready not up yet; check logs: docker compose -p hsmibot-face-ai logs --tail 100 face-ai"
-docker compose -p hsmibot-face-ai logs --tail 80 face-ai || true
+"${COMPOSE[@]}" logs --tail 80 face-ai || true
 exit 1
 REMOTE

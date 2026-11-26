@@ -103,6 +103,7 @@ class FaceTracker:
         ttl_sec: float = 2.0,
         *,
         min_quality: float = 0.0,
+        min_recognition_size: int = 0,
         reverify_sec: float = 20.0,
         retry_sec: float = 5.0,
         cache_ttl_sec: float = 30.0,
@@ -122,6 +123,8 @@ class FaceTracker:
         self._iou_threshold = iou_threshold
         self._ttl_sec = ttl_sec
         self._min_quality = min_quality
+        # 0 = no extra size gate beyond detection. Live uses 32 while detect keeps 24.
+        self._min_recognition_size = max(0, int(min_recognition_size))
         self._reverify_sec = reverify_sec
         self._retry_sec = retry_sec
         self._cache_ttl_sec = cache_ttl_sec
@@ -312,17 +315,32 @@ class FaceTracker:
         elif now - track.verified_at > self._cache_ttl_sec:
             self._reset_identity(track, "RECOGNITION_EXPIRED", new_generation=False)
 
+    @staticmethod
+    def _face_size(bbox: tuple[float, float, float, float]) -> float:
+        return min(bbox[2] - bbox[0], bbox[3] - bbox[1])
+
+    def _below_recognition_size(self, track: Track) -> bool:
+        return (
+            self._min_recognition_size > 0
+            and self._face_size(track.bbox) < self._min_recognition_size
+        )
+
     def _display(self, track: Track) -> MatchResult:
         if track.identity is not None:
             return track.identity
         if track.quality < self._min_quality:
             reason = "NO_USABLE_FACE"
+        elif self._below_recognition_size(track):
+            # Detected for overlay, but too small for ArcFace / stranger alerts.
+            reason = "BELOW_RECOGNITION_SIZE"
         else:
             reason = track.note_reason or "RECOGNITION_PENDING"
         return MatchResult("UNVERIFIED", reason, None, None, None)
 
     def _priority(self, track: Track, now: float) -> Optional[int]:
         if track.ambiguous or track.quality < self._min_quality:
+            return None
+        if self._below_recognition_size(track):
             return None
         if track.job_pending and now - track.pending_since < self._job_timeout_sec:
             return None
@@ -383,6 +401,7 @@ class FaceTracker:
 
     def apply_recognition(
         self, track_id: str, generation: int, result: MatchResult, subject_token: Optional[str] = None,
+        *, evidence: Optional[bytes] = None,
     ) -> bool:
         """Store an ArcFace result for the exact track generation it was computed for."""
         with self._lock:
@@ -394,6 +413,9 @@ class FaceTracker:
             track.last_attempt_at = now
             if track.subject_token is None:
                 track.subject_token = subject_token
+            if evidence:
+                # Prefer the JPEG/frame used for this recognition over older track-quality picks.
+                track.best_evidence = evidence
             self._expire_identity(track, now)
             self._merge(track, result, now)
             return True
@@ -440,6 +462,19 @@ class FaceTracker:
                 self._reset_identity(track, reason)
 
     # ----------------------------------------------------------------- events
+
+    def peek(self, track_id: str) -> Optional[TrackView]:
+        """Snapshot one track after ArcFace so ingest can fire without waiting for the next frame."""
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is None:
+                return None
+            face = type("PeekFace", (), {
+                "bbox": track.bbox,
+                "quality": track.quality,
+                "detection_score": 1.0,
+            })()
+            return self._view(track, face, self._clock())
 
     def mark_event(self, track_id: str) -> None:
         with self._lock:

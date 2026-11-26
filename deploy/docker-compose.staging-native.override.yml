@@ -1,0 +1,17 @@
+# Lab/staging only: native pad-to-stride fire input (640×400 → 640×416).
+# Requires fire_smoke_yolov8n_dyn.onnx on the model volume.
+# Usage:
+#   docker compose -f docker-compose.yml \
+#     -f deploy/docker-compose.vps.override.yml \
+#     -f deploy/docker-compose.staging-native.override.yml \
+#     up -d --force-recreate
+#
+# Do NOT merge this into production until scripts/benchmark_fire_native.py + matrix pass.
+services:
+  face-ai:
+    environment:
+      LIVE_FIRE_NATIVE_PIPELINE: "true"
+      LIVE_FIRE_INPUT_MODE: "native"
+      LIVE_FIRE_INPUT_SIZE: "0"
+      LIVE_FIRE_MODEL_FILENAME: "fire_smoke_yolov8n_dyn.onnx"
+      LIVE_FIRE_STRIDE: "32"

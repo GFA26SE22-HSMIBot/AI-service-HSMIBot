@@ -5,3 +5,7 @@ models/*
 __pycache__/
 .pytest_cache/
 *.pyc
+# Live/offline debug dumps (may contain faces — never commit)
+/tmp-hsmibot-ai-debug/
+debug_dumps/
+face_private/
