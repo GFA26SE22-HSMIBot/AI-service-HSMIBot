@@ -1,0 +1,8 @@
+2026-11-22T07:48:11Z
+hsmibot-be,CPU=48.92%,MEM=902.8MiB / 5.809GiB
+hsmibot-frontend,CPU=2.50%,MEM=10.63MiB / 5.809GiB
+hsmibot-face-ai-face-ai-1,CPU=133.45%,MEM=273.5MiB / 2GiB
+hsmibot-c6-broker-broker-1,CPU=0.18%,MEM=5.559MiB / 256MiB
+VmRSS:	  289012 kB
+Threads:	24
+5

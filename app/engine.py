@@ -26,6 +26,17 @@ class DetectedFace:
     landmarks: np.ndarray
 
 
+@dataclass(frozen=True)
+class DroppedFace:
+    """SCRFD hit discarded before tracking (size filter). For debug/offline only."""
+
+    bbox: tuple[int, int, int, int]
+    detection_score: float
+    face_size: int
+    quality: float
+    reason: str
+
+
 class _AlignedFace:
     """Minimal stand-in for insightface's Face: input `kps`, output `embedding`."""
 
@@ -132,30 +143,69 @@ class FaceEngine:
             )
         return output
 
-    def detect(self, image: bytes) -> tuple[np.ndarray, list["DetectedFace"]]:
+    def detect(
+        self,
+        image: bytes,
+        *,
+        min_face_size: int | None = None,
+        return_drops: bool = False,
+    ):
         """SCRFD only: faces, landmarks and a cheap quality score; no ArcFace.
 
         The decoded frame is returned so a later `embed` call can reuse it.
+        Optional ``min_face_size`` overrides settings for offline A/B only.
+        When ``return_drops`` is True, also returns DroppedFace list (size filter).
         """
         if not self.loaded:
             raise RuntimeError("face model is not ready")
         frame = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             raise ValueError("image is not a valid JPEG/PNG/WebP image")
+        return self.detect_frame(
+            frame, min_face_size=min_face_size, return_drops=return_drops,
+        )
+
+    def detect_frame(
+        self,
+        frame: np.ndarray,
+        *,
+        min_face_size: int | None = None,
+        return_drops: bool = False,
+    ):
+        """Same as detect() but on an already-decoded BGR frame (offline scripts)."""
+        if not self.loaded:
+            raise RuntimeError("face model is not ready")
+        size_floor = int(self.settings.min_face_size if min_face_size is None else min_face_size)
         boxes, landmarks = self.app.models["detection"].detect(frame, max_num=0, metric="default")
         faces: list[DetectedFace] = []
+        drops: list[DroppedFace] = []
         if boxes is None or landmarks is None:
+            if return_drops:
+                return frame, faces, drops
             return frame, faces
         for row, points in zip(boxes, landmarks):
             x1, y1, x2, y2 = [int(value) for value in row[:4]]
-            if min(x2 - x1, y2 - y1) < self.settings.min_face_size:
+            face_size = min(x2 - x1, y2 - y1)
+            det_score = round(float(row[4]), 6)
+            quality = self._quality(frame, x1, y1, x2, y2)
+            if face_size < size_floor:
+                if return_drops:
+                    drops.append(DroppedFace(
+                        bbox=(x1, y1, x2, y2),
+                        detection_score=det_score,
+                        face_size=face_size,
+                        quality=quality,
+                        reason=f"TOO_SMALL size={face_size}<{size_floor}",
+                    ))
                 continue
             faces.append(DetectedFace(
                 bbox=(x1, y1, x2, y2),
-                quality=self._quality(frame, x1, y1, x2, y2),
-                detection_score=round(float(row[4]), 6),
+                quality=quality,
+                detection_score=det_score,
                 landmarks=np.asarray(points, dtype=np.float32).copy(),
             ))
+        if return_drops:
+            return frame, faces, drops
         return frame, faces
 
     def embed(self, frame: np.ndarray, face: "DetectedFace") -> np.ndarray:
@@ -171,17 +221,33 @@ class FaceEngine:
         return raw / norm
 
     @staticmethod
-    def _quality(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> float:
+    def quality_components(
+        frame: np.ndarray, x1: int, y1: int, x2: int, y2: int,
+    ) -> tuple[float, float, float, float]:
+        """Return (quality, sharpness, size_score, face_size_px).
+
+        quality = 0.7 * sharpness + 0.3 * size_score
+        sharpness = min(1, LaplacianVar / 500)
+        size_score = min(1, min(w,h) / 160)  — far faces score lower on size alone
+        but a sharp 24px face still reaches ~0.745, so min_quality 0.35 is usually
+        sharpness-limited rather than size-limited.
+        """
         height, width = frame.shape[:2]
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(width, x2), min(height, y2)
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0:
-            return 0.0
+            return 0.0, 0.0, 0.0, 0.0
+        face_size = float(min(crop.shape[:2]))
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         sharpness = min(1.0, float(cv2.Laplacian(gray, cv2.CV_64F).var()) / 500.0)
-        size_score = min(1.0, min(crop.shape[:2]) / 160.0)
-        return round(0.7 * sharpness + 0.3 * size_score, 4)
+        size_score = min(1.0, face_size / 160.0)
+        quality = round(0.7 * sharpness + 0.3 * size_score, 4)
+        return quality, round(sharpness, 4), round(size_score, 4), face_size
+
+    @classmethod
+    def _quality(cls, frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> float:
+        return cls.quality_components(frame, x1, y1, x2, y2)[0]
 
 
 def cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:

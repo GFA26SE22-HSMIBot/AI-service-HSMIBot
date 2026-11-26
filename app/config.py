@@ -44,10 +44,20 @@ class Settings(BaseSettings):
     max_concurrent_inferences: int = 2
     match_threshold: float = 0.42
     uncertain_threshold: float = 0.34
-    min_face_size: int = 40
-    min_quality_score: float = 0.35
+    # Detection floor (SCRFD keep). Recognition floor is separate (see min_recognition_size).
+    # Rollback: 40 / 0.35 and min_recognition_size=40.
+    min_face_size: int = 24
+    # ArcFace only for faces at least this large; 24..31px stay UNVERIFIED, no stranger alert.
+    min_recognition_size: int = 32
+    min_quality_score: float = 0.30
     enrollment_min_brightness: float = 25.0
     enrollment_max_brightness: float = 240.0
+    # Yaw proxy = |nose offset along inter-eye axis| / eye_distance (SCRFD 5-point).
+    # Eye foreshortening inflates the value as yaw grows, so the upper band is wider
+    # than a literal "30°" — reject near-profile (~1.0+) while accepting mild turns.
+    enrollment_frontal_max: float = 0.18
+    enrollment_yaw_min: float = 0.08
+    enrollment_yaw_max: float = 0.80
     # TEMP test flag: skip pose/angle/duplicate/identity gates; still need one detectable face + embedding.
     enrollment_relaxed: bool = False
     # TEMP test flag: never reject enroll; always return 5 embeddings (best face or seeded filler).
@@ -71,19 +81,54 @@ class Settings(BaseSettings):
     # Cap ONNX threads for the fire session so it cannot starve SCRFD/MobileFaceNet.
     fire_onnx_threads: int = 1
     fire_debug: bool = False
+    # Live pipeline diagnosis (structured logs). Does not change thresholds or alert policy.
+    live_debug: bool = False
+    # When live_debug=true, optionally dump JPEGs under debug_dump_dir (fire/…).
+    live_debug_dump: bool = False
+    # Face crops/boxed frames only when explicitly enabled (private subdir; temporary).
+    live_debug_dump_faces: bool = False
+    debug_dump_dir: str = "/tmp/hsmibot-ai-debug"
+    debug_dump_interval_sec: float = 2.0
     # Live fire/smoke on the shared MJPEG buffer (same stream as face; never opens a second).
     live_fire_enabled: bool = False
     live_fire_fps: float = 1.0
-    live_fire_input_size: int = 320
-    # Empty = reuse fire_model_filename. Prefer the imgsz=320 export for live CPU budget.
-    live_fire_model_filename: str = "fire_smoke_yolov8n_320.onnx"
-    live_fire_confirm_hits: int = 2
+    # Far-range stationary: letterbox 640 + yolov8n.onnx. Native: pad-to-stride + dyn ONNX.
+    # LIVE_FIRE_INPUT_SIZE=0 with input_mode=native means use source WxH (pad only).
+    live_fire_input_size: int = 640
+    # Empty = reuse fire_model_filename.
+    live_fire_model_filename: str = "fire_smoke_yolov8n.onnx"
+    # 0 = reuse fire_confidence_threshold (REST). Live production uses 0.1 explicitly.
+    live_fire_confidence_threshold: float = 0.1
+    # Legacy shared confirm (fallback for smoke when smoke_confirm_hits unset).
+    live_fire_confirm_hits: int = 3
+    # Per-label confirm: FIRE alerts on first valid frame; SMOKE keeps multi-frame.
+    live_fire_fire_confirm_hits: int = 1
+    live_fire_smoke_confirm_hits: int = 3
+    live_fire_confirm_window_frames: int = 5
+    live_fire_confirm_window_sec: float = 5.0
+    # Episode spam guard (same episode only). New spatial/time episode is never blocked.
     live_fire_evidence_interval_sec: float = 60.0
-    # Ring buffer for ~10s MP4 evidence (independent of YOLO fps).
+    # Ring buffer for evidence MP4 (independent of YOLO fps).
     live_fire_evidence_fps: float = 5.0
     live_fire_evidence_seconds: float = 10.0
-    # Comma-separated YOLO labels that raise FIRE_DETECTED (sensor smoke stays separate).
-    live_fire_alert_labels: str = "fire"
+    live_fire_evidence_pre_sec: float = 4.0
+    live_fire_evidence_post_sec: float = 2.0
+    # 0 = encode at source resolution (no downscale). >0 caps longest edge.
+    live_fire_evidence_max_edge: int = 0
+    # JPEG-first alert path; MP4 encode/upload is async and must not block the alert.
+    live_fire_jpeg_first: bool = True
+    live_fire_async_mp4: bool = True
+    # Comma-separated YOLO labels that can raise alerts (fire and/or smoke).
+    live_fire_alert_labels: str = "fire,smoke"
+    # letterbox (square imgsz) | native (pad-only to stride; requires dynamic ONNX).
+    live_fire_input_mode: str = "letterbox"
+    live_fire_stride: int = 32
+    # Feature gate: when false, force letterbox path even if input_mode=native.
+    live_fire_native_pipeline: bool = False
+    live_fire_cluster_iou: float = 0.3
+    live_fire_resolve_sec: float = 8.0
+    # Soft sensor fusion: fewer hits needed for SMOKE when BE/env reports ACTIVE (optional).
+    live_fire_sensor_confirm_hits: int = 2
     # Continuous live-camera recognition (MJPEG → this process → Backend). Opt-in.
     live_stream_enabled: bool = False
     live_stream_url: str = ""
@@ -94,6 +139,9 @@ class Settings(BaseSettings):
     live_sample_fps: float = 1.0
     live_gallery_refresh_sec: float = 30.0
     live_reconnect_sec: float = 3.0
+    # When true, UNVERIFIED tracks may create evidence/alerts (AMBIGUOUS/NO_USABLE_FACE).
+    # Keep false for production: FE already shows UNVERIFIED via recognition.tracks overlay
+    # without creating stranger alerts.
     live_report_unverified: bool = False
     live_known_min_similarity: float = 0.45
     live_known_min_margin: float = 0.08
@@ -114,12 +162,14 @@ class Settings(BaseSettings):
     live_recognition_retry_sec: float = 5.0      # re-check UNKNOWN/UNVERIFIED this often
     live_recognition_cache_ttl_sec: float = 30.0  # a name not re-verified by then reverts to UNVERIFIED
     live_recognition_queue_size: int = 4         # jobs waiting for the single ArcFace worker
-    live_recognition_job_max_age_sec: float = 10.0  # drop waiting jobs older than this
+    # Drop waiting ArcFace jobs older than this so we prefer the latest frame.
+    live_recognition_job_max_age_sec: float = 5.0
     live_identity_gap_sec: float = 3.0           # seen again after this gap: forget the name
     live_track_swap_iou: float = 0.15            # faces overlapping this much may swap IDs
-    live_unknown_confirm_votes: int = 2          # agreeing UNKNOWN results before an alert
-    live_unknown_min_hits: int = 3
-    live_unknown_stable_sec: float = 2.0
+    live_unknown_confirm_votes: int = 1          # one trusted UNKNOWN ArcFace result can alert
+    # hits/stable no longer gate alerts (kept for overlay/metrics; defaults do not delay ingest).
+    live_unknown_min_hits: int = 1
+    live_unknown_stable_sec: float = 0.0
     live_evidence_interval_sec: float = 30.0
     live_presence_interval_sec: float = 5.0
     live_unverified_stable_sec: float = 10.0
@@ -163,6 +213,12 @@ class Settings(BaseSettings):
     @property
     def provider_list(self) -> list[str]:
         return [item.strip() for item in self.providers.split(",") if item.strip()]
+
+    @property
+    def effective_live_fire_confidence(self) -> float:
+        """Live YOLO conf; 0 on live_fire_confidence_threshold means reuse REST fire conf."""
+        live = float(self.live_fire_confidence_threshold)
+        return live if live > 0 else float(self.fire_confidence_threshold)
 
     @property
     def effective_model_fingerprint(self) -> str:

@@ -49,15 +49,19 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 logger.info("fire model loaded: %s", settings.fire_model_version)
             except Exception:
                 logger.exception("fire model failed to load; face service remains available")
-        # Separate ONNX session for live (typically imgsz=320) so /v1/fire/analyze can keep 640.
+        # Separate ONNX session for live so /v1/fire/analyze can keep REST letterbox settings.
         app.state.live_fire_engine = FireSmokeEngine(settings)
         if settings.live_fire_enabled:
             live_name = (settings.live_fire_model_filename or "").strip() or settings.fire_model_filename
             try:
                 app.state.live_fire_engine.load(model_filename=live_name)
                 logger.info(
-                    "live fire model loaded: %s input=%d",
-                    live_name, settings.live_fire_input_size,
+                    "live fire model loaded: %s input_size=%d mode=%s native_pipeline=%s dynamic=%s",
+                    live_name,
+                    settings.live_fire_input_size,
+                    settings.live_fire_input_mode,
+                    settings.live_fire_native_pipeline,
+                    app.state.live_fire_engine.supports_native,
                 )
             except Exception:
                 logger.exception("live fire model failed to load; face service remains available")

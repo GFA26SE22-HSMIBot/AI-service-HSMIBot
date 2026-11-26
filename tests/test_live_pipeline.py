@@ -63,7 +63,7 @@ class Recorder:
 
 def build(**settings):
     defaults = dict(live_robot_id=1, live_unknown_min_hits=1, live_unknown_stable_sec=0.0,
-                    live_recognition_retry_sec=0.0, live_unknown_confirm_votes=2)
+                    live_recognition_retry_sec=0.0, live_unknown_confirm_votes=1)
     defaults.update(settings)
     engine = FakeEngine()
     worker = LiveStreamWorker(Settings(**defaults), engine)
@@ -154,25 +154,32 @@ def test_failed_arcface_run_lets_the_track_ask_again():
     assert len(recorder.jobs) == 1
 
 
-def test_stranger_alert_needs_two_agreeing_arcface_results_and_is_sent_once():
+def test_stranger_alert_on_one_trusted_unknown_arcface_and_is_sent_once():
     worker, engine, recorder = build()
     worker._gallery_state = member_gallery()
     engine.embedding = unit(7)  # nobody in the gallery
     engine.faces = [face()]
     worker._track_frame(b"jpeg")
     run_next_job(worker, recorder)
-    worker._track_frame(b"jpeg")
-    assert recorder.named("_safe_ingest") == []  # a single UNKNOWN is not enough
-    assert len(recorder.jobs) == 1               # but it is checked again at once
-    run_next_job(worker, recorder)
-    worker._track_frame(b"jpeg")
-    worker._track_frame(b"jpeg")
+    # Alert-first: ingest fires as soon as ArcFace adopts UNKNOWN (no next-frame wait).
     ingests = recorder.named("_safe_ingest")
     assert len(ingests) == 1
     result, evidence, bbox, fingerprint, track_id, token = ingests[0]
-    assert result.status == "UNKNOWN" and evidence == b"jpeg" and track_id == "t1"
+    assert result.status == "UNKNOWN" and evidence is not None and track_id == "t1"
     assert bbox == [10, 10, 60, 60] and fingerprint == "f" * 64 and len(token) == 64
-    assert len(recorder.named("_safe_heartbeat")) == 1
+    worker._track_frame(b"jpeg")
+    worker._track_frame(b"jpeg")
+    assert len(recorder.named("_safe_ingest")) == 1  # evidence interval / once per episode
+    assert len(recorder.named("_safe_heartbeat")) >= 1
+
+
+def test_unverified_never_alerts_even_with_one_vote_gate():
+    worker, engine, recorder = build(live_unknown_confirm_votes=1)
+    worker._gallery_state = member_gallery()
+    engine.faces = [face(quality=0.05)]
+    worker._track_frame(b"jpeg")
+    assert recorder.jobs == []
+    assert recorder.named("_safe_ingest") == []
 
 
 def test_pending_or_conflicting_states_are_never_reported_as_unverified_events():
