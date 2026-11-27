@@ -89,7 +89,8 @@ class Settings(BaseSettings):
     live_debug_dump_faces: bool = False
     debug_dump_dir: str = "/tmp/hsmibot-ai-debug"
     debug_dump_interval_sec: float = 2.0
-    # Live fire/smoke on the shared MJPEG buffer (same stream as face; never opens a second).
+    # Live fire on the shared MJPEG buffer (same stream as face; never opens a second).
+    # Vision is fire-only: ONNX may still score a smoke class, but detections drop it.
     live_fire_enabled: bool = False
     live_fire_fps: float = 1.0
     # Far-range stationary: letterbox 640 + yolov8n.onnx. Native: pad-to-stride + dyn ONNX.
@@ -99,11 +100,10 @@ class Settings(BaseSettings):
     live_fire_model_filename: str = "fire_smoke_yolov8n.onnx"
     # 0 = reuse fire_confidence_threshold (REST). Live production uses 0.1 explicitly.
     live_fire_confidence_threshold: float = 0.1
-    # Legacy shared confirm (fallback for smoke when smoke_confirm_hits unset).
+    # Legacy shared confirm (fallback when fire_confirm_hits unset).
     live_fire_confirm_hits: int = 3
-    # Per-label confirm: FIRE alerts on first valid frame; SMOKE keeps multi-frame.
+    # FIRE alerts on first valid frame by default.
     live_fire_fire_confirm_hits: int = 1
-    live_fire_smoke_confirm_hits: int = 3
     live_fire_confirm_window_frames: int = 5
     live_fire_confirm_window_sec: float = 5.0
     # Episode spam guard (same episode only). New spatial/time episode is never blocked.
@@ -118,8 +118,8 @@ class Settings(BaseSettings):
     # JPEG-first alert path; MP4 encode/upload is async and must not block the alert.
     live_fire_jpeg_first: bool = True
     live_fire_async_mp4: bool = True
-    # Comma-separated YOLO labels that can raise alerts (fire and/or smoke).
-    live_fire_alert_labels: str = "fire,smoke"
+    # YOLO labels that can raise alerts. Vision product is fire-only.
+    live_fire_alert_labels: str = "fire"
     # letterbox (square imgsz) | native (pad-only to stride; requires dynamic ONNX).
     live_fire_input_mode: str = "letterbox"
     live_fire_stride: int = 32
@@ -127,7 +127,7 @@ class Settings(BaseSettings):
     live_fire_native_pipeline: bool = False
     live_fire_cluster_iou: float = 0.3
     live_fire_resolve_sec: float = 8.0
-    # Soft sensor fusion: fewer hits needed for SMOKE when BE/env reports ACTIVE (optional).
+    # Soft sensor fusion: fewer hits when BE/env reports ACTIVE temperature (optional).
     live_fire_sensor_confirm_hits: int = 2
     # Continuous live-camera recognition (MJPEG → this process → Backend). Opt-in.
     live_stream_enabled: bool = False

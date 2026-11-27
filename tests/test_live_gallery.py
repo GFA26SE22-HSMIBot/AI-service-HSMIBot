@@ -71,3 +71,12 @@ def test_expired_visitor_is_not_matchable_even_before_next_gallery_refresh():
     result = match_gallery(vector, [expired], .45, .08, .25)
     assert result.status == "UNVERIFIED"
     assert result.reason == "GALLERY_EMPTY"
+
+
+def test_unavailable_gallery_is_not_unknown():
+    vector = np.ones(512, dtype=np.float32)
+    vector /= float(np.linalg.norm(vector))
+    unavailable = match_gallery(vector, [], .45, .08, .25, gallery_available=False)
+    assert unavailable.status == "UNVERIFIED" and unavailable.reason == "GALLERY_UNAVAILABLE"
+    empty_ok = match_gallery(vector, [], .45, .08, .25, gallery_available=True)
+    assert empty_ok.status == "UNVERIFIED" and empty_ok.reason == "GALLERY_EMPTY"

@@ -47,7 +47,7 @@ def test_native_refuses_fixed_model_without_320_fallback():
 
 def test_fire_confirms_on_first_valid_frame():
     tracker = EpisodeTracker(
-        fire_confirm_hits=1, smoke_confirm_hits=3, window_frames=5, window_sec=5.0, cluster_iou=0.3,
+        fire_confirm_hits=1, window_frames=5, window_sec=5.0, cluster_iou=0.3,
     )
     det = FireDetection("fire", 1, 0.7, (100, 100, 200, 200))
     jpeg = b"\xff\xd8\xff\xd9"
@@ -60,38 +60,19 @@ def test_fire_confirms_on_first_valid_frame():
     assert ep is not None and ep.label == "fire"
 
 
-def test_smoke_still_needs_3_of_5():
+def test_smoke_detections_are_ignored():
     tracker = EpisodeTracker(
-        fire_confirm_hits=1, smoke_confirm_hits=3, window_frames=5, window_sec=5.0, cluster_iou=0.3,
+        fire_confirm_hits=1, window_frames=5, window_sec=5.0, cluster_iou=0.3,
     )
-    det = FireDetection("smoke", 0, 0.6, (100, 100, 200, 200))
+    det = FireDetection("smoke", 0, 0.9, (100, 100, 200, 200))
     jpeg = b"\xff\xd8\xff\xd9"
-    ingest_count = 0
-    for i in range(5):
-        hits = [det] if i in (0, 1, 3) else []
-        _, _, sample, drop = tracker.update(
-            hits, frame_id=f"{i:04d}", jpeg=jpeg, captured_at="t", now=float(i),
-        )
-        if sample is not None:
-            ingest_count += 1
-    assert ingest_count == 1
-    assert tracker.lifecycle == "CONFIRMED"
-
-
-def test_fire_and_smoke_are_separate_episodes():
-    tracker = EpisodeTracker(
-        fire_confirm_hits=1, smoke_confirm_hits=3, window_frames=5, window_sec=5.0, cluster_iou=0.3,
+    lifecycle, ep, sample, drop = tracker.update(
+        [det], frame_id="0001", jpeg=jpeg, captured_at="t", now=1.0,
     )
-    jpeg = b"\xff\xd8\xff\xd9"
-    fire = FireDetection("fire", 1, 0.8, (100, 100, 200, 200))
-    smoke = FireDetection("smoke", 0, 0.7, (100, 100, 200, 200))  # same bbox, different label
-    _, ep_f, s_f, d_f = tracker.update([fire], frame_id="0001", jpeg=jpeg, captured_at="t", now=1.0)
-    assert s_f is not None and d_f == "none"
-    _, ep_s, s_s, d_s = tracker.update([smoke], frame_id="0002", jpeg=jpeg, captured_at="t", now=2.0)
-    assert s_s is None  # smoke still pending
-    assert d_s.startswith("confirm_window")
-    assert ep_f is not None and ep_s is not None
-    assert ep_f.episode_id != ep_s.episode_id
+    assert sample is None
+    assert drop == "no_detection"
+    assert lifecycle == "NORMAL"
+    assert ep is None
 
 
 def test_new_episode_not_blocked_by_other_episode_cooldown():

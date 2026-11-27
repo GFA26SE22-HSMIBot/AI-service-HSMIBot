@@ -1,7 +1,7 @@
-"""Live fire/smoke worker — shares LatestFrameBuffer with face recognition.
+"""Live fire worker — shares LatestFrameBuffer with face recognition.
 
 Never opens a second MJPEG stream. Inference is single-threaded and drops stale
-frames while busy so face tracking is not blocked.
+frames while busy so face tracking is not blocked. Vision alerts are fire-only.
 
 Native pad-only inference is gated by LIVE_FIRE_NATIVE_PIPELINE + dynamic ONNX.
 Confirm uses sliding window K/N with spatial episodes (NORMAL/SUSPECTED/CONFIRMED/RESOLVED).
@@ -56,7 +56,12 @@ class FireLiveWorker:
         # Separate pools so MP4 encode never stalls the next JPEG alert POST.
         self._outbound = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fire-outbound")
         self._encode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fire-encode")
-        labels = [part.strip().lower() for part in settings.live_fire_alert_labels.split(",") if part.strip()]
+        # Vision product is fire-only; ignore any legacy smoke entries in ALERT_LABELS.
+        labels = [
+            part.strip().lower()
+            for part in settings.live_fire_alert_labels.split(",")
+            if part.strip() and part.strip().lower() == "fire"
+        ]
         self._alert_labels = frozenset(labels or ("fire",))
         self._ring = EvidenceFrameRing(
             fps=settings.live_fire_evidence_fps,
@@ -68,7 +73,6 @@ class FireLiveWorker:
         self._episodes = EpisodeTracker(
             confirm_hits=settings.live_fire_confirm_hits,
             fire_confirm_hits=settings.live_fire_fire_confirm_hits,
-            smoke_confirm_hits=settings.live_fire_smoke_confirm_hits,
             window_frames=settings.live_fire_confirm_window_frames,
             window_sec=settings.live_fire_confirm_window_sec,
             cluster_iou=settings.live_fire_cluster_iou,
@@ -118,7 +122,7 @@ class FireLiveWorker:
         log.info(
             "Live fire started robot=%s yolo_fps=%.2f evidence_fps=%.2f×%.0fs "
             "mode=%s native_flag=%s input_size=%d labels=%s "
-            "fire_confirm=%d smoke_confirm=%d/%d window=%.1fs jpeg_first=%s async_mp4=%s debug=%s",
+            "fire_confirm=%d/%d window=%.1fs jpeg_first=%s async_mp4=%s debug=%s",
             self._settings.live_robot_id,
             self._settings.live_fire_fps,
             self._settings.live_fire_evidence_fps,
@@ -128,7 +132,6 @@ class FireLiveWorker:
             self._settings.live_fire_input_size,
             sorted(self._alert_labels),
             self._settings.live_fire_fire_confirm_hits,
-            self._settings.live_fire_smoke_confirm_hits,
             self._settings.live_fire_confirm_window_frames,
             self._settings.live_fire_confirm_window_sec,
             self._settings.live_fire_jpeg_first,

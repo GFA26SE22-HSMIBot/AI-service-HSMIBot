@@ -19,7 +19,8 @@ def test_known_profiles_point_at_distinct_onnx_packs():
     assert mbf.recognizer_filename == "w600k_mbf.onnx"
     assert r100.model_name != mbf.model_name
     assert r100.face_model_version != mbf.face_model_version
-    assert r100.detector_filename == mbf.detector_filename == "scrfd_10g_bnkps.onnx"
+    assert r100.detector_filename == "scrfd_10g_bnkps.onnx"
+    assert mbf.detector_filename == "scrfd_2.5g_bnkps.onnx"
 
 
 def test_mobilefacenet_thresholds_are_not_copied_from_r100():

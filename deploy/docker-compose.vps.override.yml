@@ -14,10 +14,16 @@ services:
       MIN_RECOGNITION_SIZE: "32"
       MIN_QUALITY_SCORE: "0.30"
       DET_SIZE: "640"
-      LIVE_GALLERY_REFRESH_SEC: "10"
+      LIVE_GALLERY_REFRESH_SEC: "5"
       LIVE_STREAM_ENABLED: "true"
       LIVE_REPORT_UNVERIFIED: "false"
-      LIVE_RECOGNITION_JOB_MAX_AGE_SEC: "5"
+      LIVE_RECOGNITION_JOB_MAX_AGE_SEC: "2"
+      # Overlay / track hold — keep short so FE sticky (~1s) is not fed ghosts from AI.
+      LIVE_TRACK_TTL_SEC: "2"
+      LIVE_ACTIVE_HOLD_SEC: "1"
+      LIVE_RECOGNITION_REVERIFY_SEC: "2"
+      LIVE_RECOGNITION_RETRY_SEC: "1"
+      LIVE_RECOGNITION_CACHE_TTL_SEC: "3"
       LIVE_FIRE_ENABLED: "true"
       # P2 FPS budget experiment (was 1); roll back if VPS CPU saturates.
       LIVE_FIRE_FPS: "2"
@@ -28,10 +34,9 @@ services:
       LIVE_FIRE_CONFIDENCE_THRESHOLD: "0.1"
       LIVE_FIRE_CONFIRM_HITS: "3"
       LIVE_FIRE_FIRE_CONFIRM_HITS: "1"
-      LIVE_FIRE_SMOKE_CONFIRM_HITS: "3"
       LIVE_FIRE_CONFIRM_WINDOW_FRAMES: "5"
       LIVE_FIRE_CONFIRM_WINDOW_SEC: "5"
-      LIVE_FIRE_ALERT_LABELS: "fire,smoke"
+      LIVE_FIRE_ALERT_LABELS: "fire"
       LIVE_FIRE_JPEG_FIRST: "true"
       LIVE_FIRE_ASYNC_MP4: "true"
       # Production stays letterbox until native bench passes (see staging override).
@@ -46,5 +51,5 @@ services:
       FIRE_EVIDENCE_FFMPEG: "/app/bin/ffmpeg"
       ENROLLMENT_SKIP_VALIDATION: "false"
       ENROLLMENT_RELAXED: "false"
-      # Host-published BE (face-ai may not resolve compose DNS hsmibot-be).
-      LIVE_BACKEND_URL: "http://172.17.0.1:8080"
+      # Same Docker network as hsmibot-be (bridge IP 172.17.0.1 can break after BE recreate).
+      LIVE_BACKEND_URL: "http://hsmibot-be:8080"

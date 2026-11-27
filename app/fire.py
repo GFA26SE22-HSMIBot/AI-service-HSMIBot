@@ -220,6 +220,8 @@ class FireSmokeEngine:
                 detections.append(
                     FireDetection(self.labels[class_id], class_id, round(scores[index], 6), tuple(boxes[index]))
                 )
+        # Vision product is fire-only: keep ONNX class table for scoring, drop smoke boxes.
+        detections = [item for item in detections if item.label.strip().lower() == "fire"]
         detections.sort(key=lambda item: item.confidence, reverse=True)
         stats = FireDetectStats(
             input_size=size,

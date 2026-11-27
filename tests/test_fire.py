@@ -36,16 +36,16 @@ class FakeSession:
 
 
 @pytest.mark.parametrize("transposed", [False, True])
-def test_yolov8_raw_output_parses_both_classes_and_xyxy_boxes(transposed):
+def test_yolov8_raw_output_keeps_fire_only_and_xyxy_boxes(transposed):
     # 64x32 image is letterboxed to 640x640: scale=10 and y padding=160.
-    # Output is [1, 6, 2] => [cx, cy, w, h, smoke, fire].
+    # Output is [1, 6, 2] => [cx, cy, w, h, smoke, fire]. Smoke class is discarded.
     output = np.array([[
         [320, 320], [320, 320], [640, 640], [320, 320],
         [0.90, 0.10], [0.10, 0.95],
     ]], dtype=np.float32)
     if transposed:
         output = output.transpose(0, 2, 1)
-    engine = FireSmokeEngine(Settings(fire_confidence_threshold=0.35))
+    engine = FireSmokeEngine(Settings(fire_confidence_threshold=0.35, _env_file=None))
     engine.session = FakeSession(output)
     engine.input_name = "images"
     engine.labels = engine._read_labels(FakeMetadata.custom_metadata_map["names"])
@@ -53,7 +53,7 @@ def test_yolov8_raw_output_parses_both_classes_and_xyxy_boxes(transposed):
     detections, image_size = engine.detect(_image_bytes(64, 32))
 
     assert image_size == (64, 32)
-    assert [(item.label, item.class_id) for item in detections] == [("fire", 1), ("smoke", 0)]
+    assert [(item.label, item.class_id) for item in detections] == [("fire", 1)]
     assert detections[0].bbox == (0, 0, 64, 32)
 
 

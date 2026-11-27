@@ -347,16 +347,16 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         fire_detected = any(item.label == "fire" for item in detections)
-        smoke_detected = any(item.label == "smoke" for item in detections)
         if settings.fire_debug:
-            logger.debug("Final fireDetected=%s smokeDetected=%s", fire_detected, smoke_detected)
+            logger.debug("Final fireDetected=%s", fire_detected)
         return {
             "status": "COMPLETED",
             "model": {"name": settings.fire_model_name, "version": settings.fire_model_version, "provider": settings.provider_list[0] if settings.provider_list else "CPUExecutionProvider"},
             "image": {"width": width, "height": height},
             "detections": [{"label": item.label, "classId": item.class_id, "confidence": item.confidence, "bbox": list(item.bbox)} for item in detections],
             "fireDetected": fire_detected,
-            "smokeDetected": smoke_detected,
+            # Kept for API compatibility; vision product no longer emits smoke boxes.
+            "smokeDetected": False,
             "processingTimeMs": int((time.perf_counter() - started) * 1000),
         }
 
