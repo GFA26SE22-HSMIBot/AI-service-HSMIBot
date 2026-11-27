@@ -51,11 +51,11 @@ PROFILES: Mapping[str, RecognizerProfile] = {
     "mobilefacenet_w600k": RecognizerProfile(
         key="mobilefacenet_w600k",
         model_name="antelopev2_mbf",
-        detector_model="scrfd_10g_kps",
+        detector_model="scrfd_2.5g_kps",
         recognizer_model="mobilefacenet_w600k",
-        detector_filename="scrfd_10g_bnkps.onnx",
+        detector_filename="scrfd_2.5g_bnkps.onnx",
         recognizer_filename="w600k_mbf.onnx",
-        face_model_version="insightface-antelopev2-scrfd_10g_kps-mobilefacenet_w600k",
+        face_model_version="insightface-antelopev2-scrfd_2.5g_kps-mobilefacenet_w600k",
         # Starting points from the offline VPS benchmark; override via env after retune.
         match_threshold=0.38,
         uncertain_threshold=0.30,

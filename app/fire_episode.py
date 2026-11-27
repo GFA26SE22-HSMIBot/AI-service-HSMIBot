@@ -1,7 +1,7 @@
-"""Sliding-window confirm + spatial episode lifecycle for live fire/smoke.
+"""Sliding-window confirm + spatial episode lifecycle for live fire.
 
 FIRE can confirm on the first valid frame (fire_confirm_hits=1).
-SMOKE keeps multi-frame confirm to limit false positives.
+Non-fire labels (legacy smoke) are ignored — vision product is fire-only.
 EpisodeTracker still owns episode id, cooldown/re-ingest interval, and RESOLVED
 (= camera observation ended — not “fire extinguished”).
 """
@@ -68,23 +68,18 @@ class EpisodeTracker:
         *,
         confirm_hits: int = 3,
         fire_confirm_hits: int | None = None,
-        smoke_confirm_hits: int | None = None,
         window_frames: int = 5,
         window_sec: float = 5.0,
         cluster_iou: float = 0.3,
         resolve_sec: float = 8.0,
         evidence_interval_sec: float = 60.0,
         sensor_confirm_hits: int = 2,
+        **_legacy: object,
     ) -> None:
         fallback = max(1, int(confirm_hits))
         self.fire_confirm_hits = max(1, int(fire_confirm_hits if fire_confirm_hits is not None else 1))
-        self.smoke_confirm_hits = max(
-            1, int(smoke_confirm_hits if smoke_confirm_hits is not None else fallback)
-        )
-        self.confirm_hits = fallback  # legacy alias (smoke fallback)
-        self.window_frames = max(
-            max(self.fire_confirm_hits, self.smoke_confirm_hits), int(window_frames)
-        )
+        self.confirm_hits = fallback  # legacy alias
+        self.window_frames = max(self.fire_confirm_hits, int(window_frames))
         self.window_sec = max(0.5, float(window_sec))
         self.cluster_iou = max(0.05, float(cluster_iou))
         self.resolve_sec = max(1.0, float(resolve_sec))
@@ -95,13 +90,9 @@ class EpisodeTracker:
         self.active_episode_id: Optional[str] = None
 
     def _need_for(self, label: str, sensor_hint: bool) -> int:
-        lab = (label or "").strip().lower()
-        if lab == "fire":
-            # First valid FIRE frame alerts; sensor hint does not raise the bar.
-            return self.fire_confirm_hits
-        # Smoke keeps multi-frame confirm; soft sensor can lower the need.
-        base = self.smoke_confirm_hits
-        if sensor_hint:
+        # Fire-only: first valid frame by default; sensor hint never raises the bar.
+        base = self.fire_confirm_hits
+        if sensor_hint and base > 1:
             return min(base, self.sensor_confirm_hits)
         return base
 
@@ -120,7 +111,10 @@ class EpisodeTracker:
         ``hit_sample_for_ingest`` is set only when a new CONFIRMED ingest should fire.
         """
         ts = time.monotonic() if now is None else now
-        hit_list = list(hits)
+        hit_list = [
+            hit for hit in hits
+            if (hit.label or "").strip().lower() == "fire"
+        ]
         self._expire(ts)
 
         if not hit_list:
@@ -138,7 +132,7 @@ class EpisodeTracker:
             if ep is None:
                 ep = FireEpisode(
                     episode_id=f"ep-{uuid.uuid4().hex[:12]}",
-                    label=det.label.lower(),
+                    label="fire",
                     bbox=det.bbox,
                     best_conf=det.confidence,
                     last_hit_at=ts,
@@ -215,14 +209,13 @@ class EpisodeTracker:
         ep.samples = kept
 
     def _match(self, det: FireDetection) -> Optional[FireEpisode]:
-        """Spatial match within the same label only (fire/smoke stay separate episodes)."""
-        label = det.label.lower()
+        """Spatial match among fire episodes only."""
         best: Optional[FireEpisode] = None
         best_iou = 0.0
         for ep in self._episodes:
             if ep.lifecycle == "RESOLVED":
                 continue
-            if ep.label != label:
+            if ep.label != "fire":
                 continue
             score = _iou(ep.bbox, det.bbox)
             if score >= self.cluster_iou and score > best_iou:

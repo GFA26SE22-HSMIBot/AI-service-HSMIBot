@@ -25,11 +25,10 @@ def test_production_face_fire_defaults():
     assert s.live_fire_fps == 1.0
     assert s.live_fire_confirm_hits == 3
     assert s.live_fire_fire_confirm_hits == 1
-    assert s.live_fire_smoke_confirm_hits == 3
     assert s.live_fire_jpeg_first is True
     assert s.live_fire_async_mp4 is True
     assert s.live_fire_confirm_window_frames == 5
-    assert s.live_fire_alert_labels.startswith("fire")
+    assert s.live_fire_alert_labels == "fire"
     assert s.live_fire_native_pipeline is False
     assert s.live_fire_input_mode == "letterbox"
     assert s.live_unknown_confirm_votes == 1

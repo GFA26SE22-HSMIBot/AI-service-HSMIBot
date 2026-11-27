@@ -26,9 +26,22 @@ Service chạy ONNX Runtime CPU (`PROVIDERS=CPUExecutionProvider`). Embedding đ
 
 Lưu ý license: model pretrained công khai của InsightFace được ghi rõ cho mục đích nghiên cứu phi thương mại; nếu HSMIBot dùng thương mại, nhóm cần kiểm tra và xin license phù hợp.
 
-### Fire và smoke detection
+## AI optimization docs (P0)
 
-Service có endpoint tùy chọn `POST /v1/fire/analyze`. Model runtime là ONNX CPU, được export từ `best.pt` của [rabahdev/fire-smoke-yolov8n](https://huggingface.co/rabahdev/fire-smoke-yolov8n), với hai class `smoke` và `fire`. Bộ exporter được pin tại `requirements-fire-export.txt` để tạo ONNX nhất quán. Không cài PyTorch/Ultralytics vào image production hoặc Pi runtime. Tạo ONNX trên máy build x86_64:
+- [`docs/ai-current-state-audit.md`](docs/ai-current-state-audit.md) — architecture, effective runtime, bottlenecks
+- [`docs/ai-runtime-config-contract.md`](docs/ai-runtime-config-contract.md) — config table + proposed candidates
+- [`docs/ai-optimization-plan.md`](docs/ai-optimization-plan.md) — P0/P1/P2 plan (approval gate)
+- [`docs/ai-performance-benchmark.md`](docs/ai-performance-benchmark.md) — methodology + measured vs NOT_RUN
+- [`docs/ai-regression-test-report.md`](docs/ai-regression-test-report.md) — regression matrix
+
+```bash
+python scripts/audit_effective_runtime.py
+python scripts/benchmark_live_matrix.py --frames ./bench_frames --mode B --seconds 60
+```
+
+### Fire detection (vision fire-only)
+
+Service có endpoint tùy chọn `POST /v1/fire/analyze`. Model runtime là ONNX CPU, được export từ `best.pt` của [rabahdev/fire-smoke-yolov8n](https://huggingface.co/rabahdev/fire-smoke-yolov8n). ONNX vẫn có class `smoke`/`fire`, nhưng **live + REST chỉ giữ box `fire`** (không alert/overlay khói camera). Bộ exporter được pin tại `requirements-fire-export.txt` để tạo ONNX nhất quán. Không cài PyTorch/Ultralytics vào image production hoặc Pi runtime. Tạo ONNX trên máy build x86_64:
 
 ```bash
 python -m pip install -r requirements-fire-export.txt

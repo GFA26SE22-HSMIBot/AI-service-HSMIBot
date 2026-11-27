@@ -176,11 +176,17 @@ def match_gallery(
     known_min: float,
     known_margin: float,
     unknown_max: float,
+    *,
+    gallery_available: bool = True,
 ) -> MatchResult:
     if embedding is None or embedding.size != 512:
         return MatchResult("UNVERIFIED", "NO_USABLE_FACE", None, None, None)
+    # Failed refresh / fingerprint mismatch → never mass-UNKNOWN.
+    if not gallery_available:
+        return MatchResult("UNVERIFIED", "GALLERY_UNAVAILABLE", None, None, None)
     now = datetime.now(timezone.utc)
     gallery = [entry for entry in gallery if entry.valid_until is None or entry.valid_until > now]
+    # Valid empty house (synced version, zero identities) — still not UNKNOWN.
     if not gallery:
         return MatchResult("UNVERIFIED", "GALLERY_EMPTY", None, None, None)
     best_by: dict[str, tuple[float, GalleryEntry]] = {}
@@ -633,11 +639,14 @@ class LiveStreamWorker:
                 job.track_id, face_size, job.face.detection_score, job.face.quality, len(gallery),
             )
         embedding = self._engine.embed(job.frame, job.face)
+        # version=="" means last refresh failed; non-empty version with 0 entries is a valid empty house.
+        gallery_available = bool(gallery_version)
         result = match_gallery(
             embedding, gallery,
             self._settings.live_known_min_similarity,
             self._settings.live_known_min_margin,
             self._settings.live_unknown_max_similarity,
+            gallery_available=gallery_available,
         )
         if gallery_version != self._gallery_state[1]:
             self._release(job)  # gallery changed while ArcFace ran; this answer is stale
