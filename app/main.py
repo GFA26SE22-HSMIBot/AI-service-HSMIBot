@@ -16,6 +16,7 @@ from .enrollment import EnrollmentRejected, embedding_for_slot
 from .fire import FireSmokeEngine
 from .live_fire import FireLiveWorker
 from .live_stream import LiveStreamWorker
+from .person_runtime import PersonRuntime
 from .rgbd import assess_modalities, decode_depth, decode_ir
 from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
 from .security import service_token_dependency
@@ -78,9 +79,20 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 fire_live = FireLiveWorker(settings, app.state.live_fire_engine, buffer)
                 fire_live.start()
         app.state.fire_live_worker = fire_live
+        person = None
+        if live.frame_buffer is not None:
+            try:
+                person = PersonRuntime(settings, live.frame_buffer)
+                person.start()
+            except Exception:
+                logger.exception("person runtime failed; face and fire remain available")
+                person = None
+        app.state.person_runtime = person
         try:
             yield
         finally:
+            if person is not None:
+                person.stop()
             if fire_live is not None:
                 fire_live.stop()
             live.stop()
@@ -99,6 +111,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         if not engine or not engine.loaded:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="model is not ready")
         return {"status": "READY", "modelVersion": settings.face_model_version}
+
+    @app.get("/internal/v1/person/status", tags=["system"], dependencies=[Depends(require_service_token)])
+    def person_status() -> dict[str, object]:
+        runtime = getattr(app.state, "person_runtime", None)
+        return runtime.status() if runtime is not None else {"status": "UNAVAILABLE", "enabled": False}
 
     @app.get("/internal/v1/models", tags=["system"], dependencies=[Depends(require_service_token)])
     def models() -> dict[str, object]:

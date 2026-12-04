@@ -136,6 +136,10 @@ class Settings(BaseSettings):
     live_backend_url: str = ""
     live_gateway_key: str = ""
     live_robot_id: int = 0
+    person_model_path: str = "/app/models/person/yolov8n_person_320.onnx"
+    person_ir_stream_url: str = ""
+    person_ir_stream_key: str = ""
+    person_config_poll_seconds: float = 5.0
     live_sample_fps: float = 1.0
     live_gallery_refresh_sec: float = 30.0
     live_reconnect_sec: float = 3.0

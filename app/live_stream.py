@@ -46,17 +46,24 @@ class LatestFrameBuffer:
         self._lock = threading.Lock()
         self._jpeg: Optional[bytes] = None
         self._seq = 0
+        self._offered_at = 0.0
 
     def offer(self, jpeg: bytes) -> None:
         with self._lock:
             self._jpeg = jpeg
             self._seq += 1
+            self._offered_at = time.monotonic()
 
     def take_if_newer(self, after_seq: int) -> tuple[Optional[bytes], int]:
         with self._lock:
             if self._seq <= after_seq or self._jpeg is None:
                 return None, after_seq
             return self._jpeg, self._seq
+
+    def take_latest(self) -> tuple[Optional[bytes], int, float]:
+        """Return the current frame and its receive time without accumulating work."""
+        with self._lock:
+            return self._jpeg, self._seq, self._offered_at
 
 
 class MjpegClient:
