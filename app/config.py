@@ -92,6 +92,13 @@ class Settings(BaseSettings):
     # Live fire on the shared MJPEG buffer (same stream as face; never opens a second).
     # Vision is fire-only: ONNX may still score a smoke class, but detections drop it.
     live_fire_enabled: bool = False
+    # Optional direct emergency path; uses a dedicated broker principal and TLS CA.
+    live_fire_mqtt_host: str = ""
+    live_fire_mqtt_ca_file: str = ""
+    live_fire_mqtt_username: str = ""
+    live_fire_mqtt_password_file: str = ""
+    live_fire_mqtt_client_id: str = "hsmibot-ai-fire"
+    live_fire_mqtt_topic_prefix: str = "hsmibot/v2/robots/hsmibot"
     live_fire_fps: float = 1.0
     # Far-range stationary: letterbox 640 + yolov8n.onnx. Native: pad-to-stride + dyn ONNX.
     # LIVE_FIRE_INPUT_SIZE=0 with input_mode=native means use source WxH (pad only).

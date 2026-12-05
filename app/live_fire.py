@@ -39,10 +39,12 @@ class FireLiveWorker:
         settings: Settings,
         engine: FireSmokeEngine,
         buffer: LatestFrameBuffer,
+        emergency_publisher=None,
     ) -> None:
         self._settings = settings
         self._engine = engine
         self._buffer = buffer
+        self._emergency_publisher = emergency_publisher
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._busy = False
@@ -253,6 +255,17 @@ class FireLiveWorker:
         )
         for ep in self._episodes.mark_resolved_if_quiet():
             self._outbound.submit(self._emit_lifecycle, ep, "RESOLVED")
+
+        if ingest_sample is not None and episode is not None and drop_reason == "none" and self._emergency_publisher is not None:
+            self._emergency_publisher.publish({
+                "eventId": uuid.uuid4().hex,
+                "eventType": "FIRE_DETECTED",
+                "source": "AI_SERVICE",
+                "robotId": self._settings.live_robot_id,
+                "episodeId": episode.episode_id,
+                "confidence": ingest_sample.detection.confidence,
+                "detectedAt": detected_at,
+            })
 
         be_status = "skipped"
         relay_ok = self._relay_tracks(
