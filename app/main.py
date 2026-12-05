@@ -67,6 +67,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 logger.exception("live fire model failed to load; face service remains available")
         app.state.inference_semaphore = asyncio.Semaphore(settings.max_concurrent_inferences)
+        emergency = None
+        if settings.live_fire_enabled and settings.live_fire_mqtt_host:
+            try:
+                from .fire_emergency_mqtt import FireEmergencyPublisher
+                emergency = FireEmergencyPublisher(settings)
+                emergency.start()
+            except Exception:
+                logger.exception("Fire emergency MQTT unavailable; HTTP fire alerts remain active")
+                emergency = None
         live = LiveStreamWorker(settings, app.state.engine)
         app.state.live_worker = live
         live.start()
@@ -76,7 +85,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             if buffer is None:
                 logger.error("Live fire enabled but MJPEG buffer is unavailable (is LIVE_STREAM_ENABLED?)")
             else:
-                fire_live = FireLiveWorker(settings, app.state.live_fire_engine, buffer)
+                fire_live = FireLiveWorker(settings, app.state.live_fire_engine, buffer, emergency)
                 fire_live.start()
         app.state.fire_live_worker = fire_live
         person = None
@@ -95,6 +104,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 person.stop()
             if fire_live is not None:
                 fire_live.stop()
+            if emergency is not None:
+                emergency.stop()
             live.stop()
             live.stop_stream()
 
