@@ -1,0 +1,11 @@
+services:
+  face-ai:
+    volumes:
+      - type: bind
+        source: /etc/ssl/certs/ca-certificates.crt
+        target: /run/secrets/mqtt-ca.pem
+        read_only: true
+      - type: bind
+        source: /srv/hsmibot/ai-fire-mqtt-password
+        target: /run/secrets/ai-fire-mqtt-password
+        read_only: true

@@ -15,7 +15,7 @@ echo "Syncing sources → ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
 "${SSH[@]}" "${REMOTE_USER}@${REMOTE_HOST}" "mkdir -p '$REMOTE_DIR/models/antelopev2' '$REMOTE_DIR/models/fire_smoke'"
 "${RSYNC[@]}" \
   --exclude '.git' --exclude '.venv' --exclude '__pycache__' --exclude '.env' \
-  --exclude 'models/' --exclude '.pytest_cache' --exclude 'tests/' \
+  --exclude 'models/' --exclude 'bin/' --exclude '.pytest_cache' --exclude 'tests/' \
   "$ROOT/" "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/"
 
 if [[ -d "${FACE_MODELS_DIR:-/tmp/hsmibot-antelopev2}" ]]; then
@@ -96,6 +96,9 @@ docker rm -f hsmibot-vision-worker 2>/dev/null || true
 docker rmi hsmibot-vision-worker:latest 2>/dev/null || true
 
 COMPOSE=(docker compose -p hsmibot-face-ai -f docker-compose.yml -f deploy/docker-compose.vps.override.yml)
+if [[ -f /srv/hsmibot/ai-fire-mqtt-password ]]; then
+  COMPOSE+=( -f deploy/docker-compose.fire-alarm.override.yml )
+fi
 "${COMPOSE[@]}" build
 "${COMPOSE[@]}" up -d --force-recreate
 sleep 5
