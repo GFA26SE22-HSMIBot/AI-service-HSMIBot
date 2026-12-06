@@ -8,6 +8,8 @@ services:
       # Static ffmpeg (libx264) so fire evidence MP4 plays in browsers.
       - ./bin:/app/bin:ro
     environment:
+      # The container root is read-only; Fontconfig must cache under the writable /tmp tmpfs.
+      XDG_CACHE_HOME: "/tmp"
       # Stationary production (2026-11-24+). Overrides .env so stale keys cannot win.
       # Rollback: see docs/production-far-range-rollback.md
       MIN_FACE_SIZE: "24"
