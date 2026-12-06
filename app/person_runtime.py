@@ -154,7 +154,9 @@ class PersonRuntime:
                     delivered = True
                     break
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("Person event delivery attempt %d failed: %s", attempt + 1, type(exc).__name__)
+                    status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
+                    log.warning("Person event delivery attempt %d failed: %s%s", attempt + 1,
+                                type(exc).__name__, f" HTTP {status}" if status is not None else "")
                     if self._stop.wait(1):
                         break
             if delivered and len(clip) >= 2 and self.worker.accepts_generation(generation):
