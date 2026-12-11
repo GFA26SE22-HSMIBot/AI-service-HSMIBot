@@ -1,6 +1,7 @@
 """Model identity must describe the ONNX sessions actually used by inference."""
 
 import hashlib
+from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -79,7 +80,7 @@ def test_recognition_can_have_its_own_thread_share(tmp_path, monkeypatch):
         inter_op_num_threads = 0
 
     def session(path, sess_options, providers):
-        created[path.rsplit('/', 1)[-1]] = sess_options.intra_op_num_threads
+        created[Path(path).name] = sess_options.intra_op_num_threads
         return 'limited'
 
     ort = ModuleType('onnxruntime')

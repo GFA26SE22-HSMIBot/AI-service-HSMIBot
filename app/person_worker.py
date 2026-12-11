@@ -4,12 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import threading
+
 import time
 from typing import Callable
 
 import cv2
 import numpy as np
 
+from .camera_stream import MjpegClient, received_at
 from .person import PersonDetector
 from .person_event import PersonEvent, PersonEventManager
 from .person_source import ImageSourceSelector, brightness
@@ -38,12 +40,13 @@ class PersonConfig:
 class PersonWorker:
     def __init__(self, detector: PersonDetector, rgb,
                  *, ir_url: str = "", ir_key: str = "",
-                 on_event: Callable[[PersonEvent, bytes, int, list[bytes]], None] | None = None):
+                 on_event: Callable[[PersonEvent, bytes, int, list[bytes]], None] | None = None, vision=None):
         self.detector = detector
         self.rgb = rgb
         self.ir_url = ir_url
         self.ir_key = ir_key
         self.on_event = on_event
+        self._vision = vision
         self.selector = ImageSourceSelector()
         self.events = PersonEventManager()
         self._lock = threading.Lock()
@@ -103,7 +106,6 @@ class PersonWorker:
 
     def _start_ir(self) -> None:
         if self._ir_client is None and self.ir_url:
-            from .live_stream import MjpegClient
             client = MjpegClient(self.ir_url, self.ir_key, 3.0)
             self._ir_client = client
             client.start()
@@ -179,6 +181,17 @@ class PersonWorker:
                 self._source = source
                 self._last_latency_ms = latency
                 event = self.events.observe(self._last_inference, source, found)
+            if self._vision is not None:
+                height, width = frame.shape[:2]
+                detections = []
+                for index, detection in enumerate(found):
+                    x1, y1, x2, y2 = detection.bbox
+                    detections.append({
+                        "type": "PERSON", "trackId": f"person-{index}", "confidence": detection.confidence,
+                        "bbox": [x1 / width, y1 / height, x2 / width, y2 / height],
+                    })
+                captured_at = received_at(ir_at if source == "IR" else rgb_at)
+                self._vision.publish("PERSON", source, f"{source.lower()}-{seq}", captured_at, detections)
             if event and self.on_event:
                 # The callback must check the generation again at delivery time.
                 # A queued network request may otherwise outlive OFF.

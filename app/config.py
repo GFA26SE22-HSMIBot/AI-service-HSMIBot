@@ -142,6 +142,9 @@ class Settings(BaseSettings):
     live_stream_key: str = ""
     live_backend_url: str = ""
     live_gateway_key: str = ""
+    vision_ws_signing_key: str = ""
+    vision_legacy_track_relay: bool = True
+    live_event_db: str = "/app/state/live-events.sqlite3"
     live_robot_id: int = 0
     person_model_path: str = "/app/models/person/yolov8n_person_320.onnx"
     person_ir_stream_url: str = ""

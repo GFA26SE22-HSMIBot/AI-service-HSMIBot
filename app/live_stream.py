@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 import requests
 
+from .camera_stream import LatestFrameBuffer, MjpegClient, received_at
 from .config import Settings
 from .debug_capture import DebugCapture
 from .engine import FaceEngine
@@ -39,133 +40,6 @@ _TOKEN_PROJECTION = np.random.default_rng(490).standard_normal((64, 512), dtype=
 # UNVERIFIED reasons that come from a real ArcFace/quality outcome. The others
 # (PENDING, EXPIRED, CONFLICT, TRACK_AMBIGUOUS...) are tracker states, never reported.
 _REPORTABLE_UNVERIFIED = frozenset({"AMBIGUOUS", "NO_USABLE_FACE"})
-
-
-class LatestFrameBuffer:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._jpeg: Optional[bytes] = None
-        self._seq = 0
-        self._offered_at = 0.0
-
-    def offer(self, jpeg: bytes) -> None:
-        with self._lock:
-            self._jpeg = jpeg
-            self._seq += 1
-            self._offered_at = time.monotonic()
-
-    def take_if_newer(self, after_seq: int) -> tuple[Optional[bytes], int]:
-        with self._lock:
-            if self._seq <= after_seq or self._jpeg is None:
-                return None, after_seq
-            return self._jpeg, self._seq
-
-    def take_latest(self) -> tuple[Optional[bytes], int, float]:
-        """Return the current frame and its receive time without accumulating work."""
-        with self._lock:
-            return self._jpeg, self._seq, self._offered_at
-
-
-class MjpegClient:
-    def __init__(self, url: str, secret: str, reconnect_sec: float) -> None:
-        self._url = url
-        self._secret = secret
-        self._reconnect_sec = reconnect_sec
-        self.buffer = LatestFrameBuffer()
-        self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-
-    def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="live-mjpeg", daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._consume_once()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("MJPEG disconnected (%s); retry in %.1fs", type(exc).__name__, self._reconnect_sec)
-            if self._stop.wait(self._reconnect_sec):
-                return
-
-    def _consume_once(self) -> None:
-        headers = {"Accept": "multipart/x-mixed-replace"}
-        if self._secret:
-            headers["X-Robot-Camera-Key"] = self._secret
-        with requests.get(self._url, headers=headers, stream=True, timeout=(5, 30)) as resp:
-            if resp.status_code != 200:
-                raise RuntimeError(f"stream HTTP {resp.status_code}")
-            boundary = _boundary(resp.headers.get("Content-Type", ""))
-            if not boundary:
-                raise RuntimeError("not multipart/x-mixed-replace")
-            marker = b"--" + boundary.encode("ascii", "ignore")
-            buf = b""
-            for chunk in resp.iter_content(chunk_size=65536):
-                if self._stop.is_set():
-                    return
-                if not chunk:
-                    time.sleep(0.01)
-                    continue
-                buf += chunk
-                while True:
-                    start = buf.find(marker)
-                    if start < 0:
-                        if len(buf) > 2_000_000:
-                            buf = buf[-65536:]
-                        break
-                    next_start = buf.find(marker, start + len(marker))
-                    if next_start < 0:
-                        if start > 0:
-                            buf = buf[start:]
-                        break
-                    part = buf[start + len(marker) : next_start]
-                    buf = buf[next_start:]
-                    jpeg = _jpeg_from_part(part)
-                    if jpeg:
-                        self.buffer.offer(jpeg)
-
-
-def _boundary(content_type: str) -> Optional[str]:
-    if "multipart/x-mixed-replace" not in content_type.lower():
-        return None
-    for piece in content_type.split(";"):
-        piece = piece.strip()
-        if piece.lower().startswith("boundary="):
-            value = piece.split("=", 1)[1].strip().strip('"').strip("'")
-            return value.lstrip("-") if value.startswith("--") else value
-    return None
-
-
-def _jpeg_from_part(part: bytes) -> Optional[bytes]:
-    if part.startswith(b"\r\n"):
-        part = part[2:]
-    elif part.startswith(b"\n"):
-        part = part[1:]
-    header_end = part.find(b"\r\n\r\n")
-    if header_end < 0:
-        return None
-    headers = part[:header_end].decode("latin-1", "replace")
-    body = part[header_end + 4 :]
-    length = None
-    for line in headers.split("\r\n"):
-        if line.lower().startswith("content-length:"):
-            try:
-                length = int(line.split(":", 1)[1].strip())
-            except ValueError:
-                return None
-    if length is None or length <= 0 or length > 4_000_000:
-        soi = body.find(b"\xff\xd8")
-        eoi = body.find(b"\xff\xd9")
-        if soi < 0 or eoi < soi:
-            return None
-        return body[soi : eoi + 2]
-    body = body[:length]
-    return body if body.startswith(b"\xff\xd8") else None
 
 
 def _parse_instant(value) -> Optional[datetime]:
@@ -218,12 +92,15 @@ def match_gallery(
 class LiveStreamWorker:
     """Background thread owned by the Face AI process."""
 
-    def __init__(self, settings: Settings, engine: FaceEngine) -> None:
+    def __init__(self, settings: Settings, engine: FaceEngine, *, vision=None, dispatch=None, frame_buffer: Optional[LatestFrameBuffer] = None) -> None:
+        self._vision = vision
+        self._dispatch = dispatch
         self._settings = settings
         self._engine = engine
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._mjpeg: Optional[MjpegClient] = None
+        self._buffer = frame_buffer
         # (entries, version) is replaced as one object so ArcFace never reads a torn pair.
         self._gallery_state: tuple[List[GalleryEntry], str] = ([], "")
         self._tracked_gallery_version = ""
@@ -249,6 +126,7 @@ class LiveStreamWorker:
             max_age_sec=settings.live_recognition_job_max_age_sec,
         )
         self._outbound = ThreadPoolExecutor(max_workers=2, thread_name_prefix="face-outbound")
+        self._relay_task = None
         self._frame_counter = 0
         self._fps_window_start = time.monotonic()
         self._fps_count = 0
@@ -274,7 +152,7 @@ class LiveStreamWorker:
     @property
     def frame_buffer(self) -> Optional[LatestFrameBuffer]:
         """Shared MJPEG latest-frame buffer for sibling workers (e.g. live fire)."""
-        return self._mjpeg.buffer if self._mjpeg is not None else None
+        return self._buffer
 
     def start(self) -> None:
         if not self._settings.live_stream_enabled:
@@ -286,12 +164,12 @@ class LiveStreamWorker:
         if self._settings.live_robot_id <= 0 or not self._settings.live_gateway_key:
             log.error("Live stream enabled but LIVE_ROBOT_ID / LIVE_GATEWAY_KEY missing")
             return
-        self._mjpeg = MjpegClient(
-            self._settings.live_stream_url,
-            self._settings.live_stream_key,
-            self._settings.live_reconnect_sec,
-        )
-        self._mjpeg.start()
+        if self._buffer is None:
+            self._mjpeg = MjpegClient(
+                self._settings.live_stream_url, self._settings.live_stream_key, self._settings.live_reconnect_sec,
+            )
+            self._mjpeg.start()
+            self._buffer = self._mjpeg.buffer
         self._recognizer.start()
         self._thread = threading.Thread(target=self._loop, name="live-tracking", daemon=True)
         self._thread.start()
@@ -372,6 +250,7 @@ class LiveStreamWorker:
     def _ingest(
         self, result: MatchResult, evidence: Optional[bytes], bbox, fingerprint: str,
         track_id: Optional[str] = None, subject_token: Optional[str] = None,
+        captured_at: Optional[str] = None,
     ) -> None:
         url = (
             f"{self._settings.live_backend_url.rstrip('/')}"
@@ -385,7 +264,7 @@ class LiveStreamWorker:
             "status": result.status,
             "reason": result.reason,
             "modelFingerprint": fingerprint,
-            "capturedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "capturedAt": captured_at or received_at(time.monotonic()),
         }
         if track_id:
             data["trackId"] = track_id
@@ -401,6 +280,13 @@ class LiveStreamWorker:
             data["margin"] = str(result.margin)
         if bbox is not None:
             data["bboxJson"] = str(list(bbox)).replace("'", '"')
+        if self._dispatch is not None:
+            fields = ("eventKey", "status", "trackId", "subjectToken", "modelFingerprint", "capturedAt")
+            parts = {field: (None, data[field]) for field in fields if field in data}
+            if evidence:
+                parts["evidence"] = ("evidence.jpg", evidence, "image/jpeg")
+            self._dispatch.enqueue(event_key, 2, url, parts, expected="eventId")
+            return
         # Always multipart: BE /events only consumes MULTIPART_FORM_DATA. Sending
         # application/x-www-form-urlencoded (files=None) falls through Security → 401.
         files = {key: (None, value) for key, value in data.items()}
@@ -484,19 +370,20 @@ class LiveStreamWorker:
         }, timeout=5).raise_for_status()
 
     def _loop(self) -> None:
-        assert self._mjpeg is not None
+        assert self._buffer is not None
         seq = 0
         self._refresh_gallery(force=True)
         while not self._stop.is_set():
             started = time.monotonic()
             interval = self._frame_interval()
             self._refresh_gallery()
-            jpeg, seq = self._mjpeg.buffer.take_if_newer(seq)
-            if jpeg is None:
+            jpeg, current_seq, offered_at = self._buffer.take_latest()
+            if jpeg is None or current_seq == seq:
                 time.sleep(0.05)
                 continue
             try:
-                self._track_frame(jpeg)
+                seq = current_seq
+                self._track_frame(jpeg, seq, received_at(offered_at))
             except Exception as exc:  # noqa: BLE001
                 log.warning("Tracking failed: %s", type(exc).__name__)
             _sleep_remaining(started, interval)
@@ -520,7 +407,7 @@ class LiveStreamWorker:
             self._fps_window_start = time.monotonic()
         return self._measured_fps
 
-    def _track_frame(self, jpeg: bytes) -> None:
+    def _track_frame(self, jpeg: bytes, sequence: int = 0, captured_at: Optional[str] = None) -> None:
         """Detect + track one frame. Never runs ArcFace, so it never waits for it."""
         _, gallery_version = self._gallery_state
         if gallery_version != self._tracked_gallery_version:
@@ -535,12 +422,23 @@ class LiveStreamWorker:
             frame, faces, drops = self._engine.detect(jpeg, return_drops=True)
         else:
             frame, faces = self._engine.detect(jpeg)
-        captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        captured_at = captured_at or received_at(time.monotonic())
         self._evidence_ring.offer(jpeg, frame_id=frame_id)
         views = self._tracker.update(faces, jpeg)
         height, width = frame.shape[:2]
-        self._outbound.submit(self._safe_relay, views, width, height, captured_at, gallery_version)
-        self._schedule_recognition(views, frame)
+        if self._vision is not None:
+            detections = []
+            for view in views:
+                x1, y1, x2, y2 = view.bbox
+                detections.append({
+                    "type": "FACE", "trackId": view.track_id, "status": view.result.status,
+                    "displayName": view.result.entry.display_name if view.result.entry else "",
+                    "bbox": [x1 / width, y1 / height, x2 / width, y2 / height],
+                })
+            self._vision.publish("FACE", "RGB", f"rgb-{sequence}", captured_at, detections)
+        if self._settings.vision_legacy_track_relay and (self._relay_task is None or self._relay_task.done()):
+            self._relay_task = self._outbound.submit(self._safe_relay, views, width, height, captured_at, gallery_version)
+        self._schedule_recognition(views, frame, captured_at)
         self._emit_events(views, captured_at)
 
         if self._settings.live_debug:
@@ -615,7 +513,7 @@ class LiveStreamWorker:
             boxes += [("drop", d.detection_score, d.bbox) for d in drops]
             self._debug.save_face(frame, frame_id, boxes, tag="det" if faces or drops else "empty")
 
-    def _schedule_recognition(self, views: list[TrackView], frame) -> None:
+    def _schedule_recognition(self, views: list[TrackView], frame, captured_at: Optional[str] = None) -> None:
         for view in views:
             if view.recognition_priority is None:
                 if self._settings.live_debug and view.quality < self._settings.min_quality_score:
@@ -628,6 +526,7 @@ class LiveStreamWorker:
                 continue
             job = RecognitionJob(
                 view.track_id, view.generation, view.recognition_priority, frame, view.face, time.monotonic(),
+                captured_at=captured_at,
             )
             if not self._recognizer.submit(job):
                 self._tracker.release_recognition(view.track_id, view.generation)
@@ -671,7 +570,7 @@ class LiveStreamWorker:
         )
         if applied:
             # Alert-first: do not wait for the next MJPEG sample / track presence.
-            self._emit_events_for_track(job.track_id)
+            self._emit_events_for_track(job.track_id, job.captured_at)
         elapsed_ms = (time.monotonic() - started) * 1000
         log.info(
             "Recognized track=%s status=%s reason=%s sim=%s applied=%s in %.0fms",
@@ -720,6 +619,7 @@ class LiveStreamWorker:
                 result.status == "UNVERIFIED"
                 and result.reason in _REPORTABLE_UNVERIFIED
                 and settings.live_report_unverified
+                and self._dispatch is None
                 and view.stable_sec >= settings.live_unverified_stable_sec
             )
             if (unknown_ready or unverified_ready) and (
@@ -729,11 +629,17 @@ class LiveStreamWorker:
                 if not evidence:
                     snapped = self._evidence_ring.snapshot_around(now, 2.0, 0.5)
                     evidence = snapped[-1] if snapped else None
-                self._tracker.mark_event(view.track_id)
-                self._outbound.submit(
-                    self._safe_ingest, result, evidence, list(view.face.bbox),
-                    fingerprint, view.track_id, view.subject_token,
-                )
+                args = (result, evidence, list(view.face.bbox), fingerprint, view.track_id, view.subject_token)
+                if self._dispatch is not None:
+                    try:
+                        self._ingest(*args, captured_at=captured_at)
+                    except Exception:
+                        log.exception("Could not persist recognition event")
+                        continue
+                    self._tracker.mark_event(view.track_id)
+                else:
+                    self._tracker.mark_event(view.track_id)
+                    self._outbound.submit(self._safe_ingest, *args)
             if unknown_ready and now - view.last_presence_at >= settings.live_presence_interval_sec:
                 self._tracker.mark_presence(view.track_id)
                 self._outbound.submit(self._safe_heartbeat, view.track_id, captured_at)

@@ -96,6 +96,9 @@ docker rm -f hsmibot-vision-worker 2>/dev/null || true
 docker rmi hsmibot-vision-worker:latest 2>/dev/null || true
 
 COMPOSE=(docker compose -p hsmibot-face-ai -f docker-compose.yml -f deploy/docker-compose.vps.override.yml)
+if docker network inspect hsmibot-vision >/dev/null 2>&1; then
+  COMPOSE+=(-f deploy/docker-compose.vision.override.yml)
+fi
 if [[ -f /srv/hsmibot/ai-fire-mqtt-password ]]; then
   COMPOSE+=( -f deploy/docker-compose.fire-alarm.override.yml )
 fi

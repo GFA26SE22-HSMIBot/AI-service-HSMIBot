@@ -1,0 +1,10 @@
+services:
+  face-ai:
+    networks:
+      default:
+      vision:
+
+networks:
+  vision:
+    name: hsmibot-vision
+    external: true
