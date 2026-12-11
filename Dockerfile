@@ -15,7 +15,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 COPY app ./app
 
 RUN useradd --create-home --uid 10001 appuser \
-    && mkdir -p /app/models \
+    && mkdir -p /app/models /app/state \
     && chown -R appuser:appuser /app
 USER appuser
 

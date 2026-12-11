@@ -25,7 +25,7 @@ from .debug_capture import DebugCapture
 from .fire import FireDetection, FireDetectStats, FireSmokeEngine
 from .fire_episode import EpisodeTracker, FireEpisode, HitSample
 from .fire_evidence_ring import EvidenceFrameRing, encode_mp4_from_jpegs
-from .live_stream import LatestFrameBuffer
+from .camera_stream import LatestFrameBuffer, received_at
 from .resource_stats import ResourceMonitor
 
 log = logging.getLogger("hsmibot.live_fire")
@@ -40,7 +40,10 @@ class FireLiveWorker:
         engine: FireSmokeEngine,
         buffer: LatestFrameBuffer,
         emergency_publisher=None,
+        *, vision=None, dispatch=None,
     ) -> None:
+        self._vision = vision
+        self._dispatch = dispatch
         self._settings = settings
         self._engine = engine
         self._buffer = buffer
@@ -57,6 +60,9 @@ class FireLiveWorker:
         self._sensor_hint = False
         # Separate pools so MP4 encode never stalls the next JPEG alert POST.
         self._outbound = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fire-outbound")
+        self._legacy_relay = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fire-overlay")
+        self._legacy_relay_task = None
+        self._alert_outbound = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fire-alert")
         self._encode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fire-encode")
         # Vision product is fire-only; ignore any legacy smoke entries in ALERT_LABELS.
         labels = [
@@ -145,8 +151,10 @@ class FireLiveWorker:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
+        self._legacy_relay.shutdown(wait=False, cancel_futures=True)
         self._outbound.shutdown(wait=False, cancel_futures=True)
-        self._encode_pool.shutdown(wait=False, cancel_futures=True)
+        self._alert_outbound.shutdown(wait=True)
+        self._encode_pool.shutdown(wait=True)
 
     def set_sensor_hint(self, active: bool) -> None:
         """Soft fusion from BE/env — reduces confirm hits when True."""
@@ -163,12 +171,13 @@ class FireLiveWorker:
             if wait > 0 and self._stop.wait(wait):
                 return
             next_at = time.monotonic() + evidence_interval
-            jpeg, seq = self._buffer.take_if_newer(seq)
-            if jpeg is None:
+            jpeg, current_seq, offered_at = self._buffer.take_latest()
+            if jpeg is None or current_seq == seq:
                 # Still resolve quiet episodes.
                 for ep in self._episodes.mark_resolved_if_quiet():
                     self._outbound.submit(self._emit_lifecycle, ep, "RESOLVED")
                 continue
+            seq = current_seq
             frame_id_preview = f"{self._frame_counter + 1:08d}"
             self._ring.offer(jpeg, frame_id=frame_id_preview)
             if self._busy:
@@ -178,7 +187,7 @@ class FireLiveWorker:
             self._last_yolo_at = time.monotonic()
             self._busy = True
             try:
-                self._process(jpeg, buffer_seq=seq)
+                self._process(jpeg, buffer_seq=seq, captured_at=received_at(offered_at))
             except Exception:  # noqa: BLE001
                 log.exception("Live fire frame failed")
             finally:
@@ -199,7 +208,7 @@ class FireLiveWorker:
             return None
         return size
 
-    def _process(self, jpeg: bytes, buffer_seq: int = 0) -> None:
+    def _process(self, jpeg: bytes, buffer_seq: int = 0, captured_at: Optional[str] = None) -> None:
         frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             return
@@ -243,8 +252,8 @@ class FireLiveWorker:
 
         alert_hits = [item for item in detections if item.label.lower() in self._alert_labels]
         other_hits = [item for item in detections if item.label.lower() not in self._alert_labels]
-        captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        detected_at = captured_at
+        detected_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        captured_at = captured_at or detected_at
 
         lifecycle, episode, ingest_sample, drop_reason = self._episodes.update(
             alert_hits,
@@ -268,11 +277,21 @@ class FireLiveWorker:
             })
 
         be_status = "skipped"
-        relay_ok = self._relay_tracks(
-            detections, width, height, captured_at, latency_ms, frame_id, lifecycle, episode,
-            stats,
-        )
-        be_status = "tracks_ok" if relay_ok else "tracks_fail"
+        if self._vision is not None:
+            overlay = []
+            for index, item in enumerate(detections):
+                x1, y1, x2, y2 = item.bbox
+                overlay.append({
+                    "type": item.label.upper(), "trackId": f"{item.label}-{index}",
+                    "confidence": item.confidence, "bbox": [x1 / width, y1 / height, x2 / width, y2 / height],
+                })
+            self._vision.publish("FIRE", "RGB", f"rgb-{buffer_seq}", captured_at, overlay, lifecycle=lifecycle)
+        if self._settings.vision_legacy_track_relay and (
+                self._legacy_relay_task is None or self._legacy_relay_task.done()):
+            self._legacy_relay_task = self._legacy_relay.submit(
+                self._relay_tracks, detections, width, height, captured_at, latency_ms, frame_id,
+                lifecycle, episode, stats,
+            )
 
         ingest_scheduled = False
         if ingest_sample is not None and episode is not None and drop_reason == "none":
@@ -284,7 +303,7 @@ class FireLiveWorker:
             )
             if not ring_frames:
                 ring_frames = [ingest_sample.jpeg]
-            self._outbound.submit(
+            self._alert_outbound.submit(
                 self._ingest,
                 ingest_sample,
                 episode,
@@ -480,18 +499,19 @@ class FireLiveWorker:
         }
         files = {key: (None, value) for key, value in data.items()}
 
-        # Thumbnail = hit frame (optionally annotated).
-        thumb = sample.jpeg
-        try:
-            img = cv2.imdecode(np.frombuffer(sample.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if img is not None:
-                cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-                if ok:
-                    thumb = buf.tobytes()
-        except Exception:  # noqa: BLE001
-            pass
-        files["thumbnail"] = ("thumbnail.jpg", thumb, "image/jpeg")
+        if self._dispatch is None:
+            # Thumbnail = hit frame (optionally annotated).
+            thumb = sample.jpeg
+            try:
+                img = cv2.imdecode(np.frombuffer(sample.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if img is not None:
+                    cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+                    if ok:
+                        thumb = buf.tobytes()
+            except Exception:  # noqa: BLE001
+                pass
+            files["thumbnail"] = ("thumbnail.jpg", thumb, "image/jpeg")
 
         frames = ring_frames if ring_frames else ([sample.jpeg] if sample.jpeg else [])
         jpeg_first = bool(self._settings.live_fire_jpeg_first)
@@ -515,6 +535,19 @@ class FireLiveWorker:
                 log.warning("Fire MP4 encode failed; falling back to JPEG evidence")
                 files["evidence"] = ("evidence.jpg", sample.jpeg, "image/jpeg")
                 evidence_kind = "IMAGE"
+
+        if self._dispatch is not None:
+            for field in ("bboxJson", "detectionsJson", "latencyMs", "srcWidth", "srcHeight",
+                          "tensorWidth", "tensorHeight", "inputMode"):
+                files.pop(field, None)
+            try:
+                self._dispatch.enqueue(event_key, 1, url, files, expected="eventId")
+            except Exception:
+                log.exception("Could not persist fire event %s", event_key)
+                return
+            if async_mp4 and frames:
+                self._encode_pool.submit(self._attach_mp4_async, event_key, None, frames, sample.frame_id, episode.episode_id)
+            return
 
         event_id = None
         try:
@@ -591,6 +624,9 @@ class FireLiveWorker:
             "eventKey": (None, event_key),
             "evidence": ("evidence.mp4", mp4, "video/mp4"),
         }
+        if self._dispatch is not None:
+            self._dispatch.enqueue(event_key + ":video", 4, url, files, expected="eventId", dependency=event_key)
+            return
         if event_id is not None:
             files["eventId"] = (None, str(event_id))
         try:

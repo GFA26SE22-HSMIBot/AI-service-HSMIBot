@@ -7,9 +7,10 @@ from contextlib import asynccontextmanager
 
 import cv2
 import numpy as np
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status, WebSocket
 from fastapi.responses import JSONResponse
 
+from .camera_stream import MjpegClient
 from .config import Settings, get_settings
 from .engine import FaceEngine, cosine_similarity
 from .enrollment import EnrollmentRejected, embedding_for_slot
@@ -17,6 +18,8 @@ from .fire import FireSmokeEngine
 from .live_fire import FireLiveWorker
 from .live_stream import LiveStreamWorker
 from .person_runtime import PersonRuntime
+from .event_dispatcher import EventDispatcher
+from .vision_realtime import VisionRealtime
 from .rgbd import assess_modalities, decode_depth, decode_ir
 from .schemas import DetectionFace, DetectionResponse, EnrollmentResponse, FaceTemplate, RecognitionMetadata, RecognitionResponse
 from .security import service_token_dependency
@@ -76,26 +79,34 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 logger.exception("Fire emergency MQTT unavailable; HTTP fire alerts remain active")
                 emergency = None
-        live = LiveStreamWorker(settings, app.state.engine)
+        vision = VisionRealtime(settings.live_robot_id, settings.vision_ws_signing_key)
+        app.state.vision = vision
+        dispatch = None
+        if settings.live_stream_enabled and settings.live_backend_url and settings.live_gateway_key:
+            dispatch = EventDispatcher(settings.live_event_db, settings.live_gateway_key)
+            dispatch.start()
+        camera = None
+        if dispatch is not None and settings.live_stream_url and settings.live_robot_id > 0:
+            camera = MjpegClient(settings.live_stream_url, settings.live_stream_key, settings.live_reconnect_sec)
+            camera.start()
+        buffer = camera.buffer if camera is not None else None
+        live = LiveStreamWorker(settings, app.state.engine, vision=vision, dispatch=dispatch, frame_buffer=buffer)
         app.state.live_worker = live
-        live.start()
+        if buffer is not None and app.state.engine.loaded:
+            live.start()
         fire_live = None
-        if settings.live_fire_enabled and app.state.live_fire_engine.loaded:
-            buffer = live.frame_buffer
-            if buffer is None:
-                logger.error("Live fire enabled but MJPEG buffer is unavailable (is LIVE_STREAM_ENABLED?)")
-            else:
-                fire_live = FireLiveWorker(settings, app.state.live_fire_engine, buffer, emergency)
-                fire_live.start()
+        if buffer is not None and settings.live_fire_enabled and app.state.live_fire_engine.loaded:
+            fire_live = FireLiveWorker(settings, app.state.live_fire_engine, buffer, emergency,
+                                       vision=vision, dispatch=dispatch)
+            fire_live.start()
         app.state.fire_live_worker = fire_live
         person = None
-        if live.frame_buffer is not None:
+        if buffer is not None:
             try:
-                person = PersonRuntime(settings, live.frame_buffer)
+                person = PersonRuntime(settings, buffer, vision=vision, dispatch=dispatch)
                 person.start()
             except Exception:
                 logger.exception("person runtime failed; face and fire remain available")
-                person = None
         app.state.person_runtime = person
         try:
             yield
@@ -107,10 +118,17 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             if emergency is not None:
                 emergency.stop()
             live.stop()
-            live.stop_stream()
+            if camera is not None:
+                camera.stop()
+            if dispatch is not None:
+                dispatch.stop()
 
     app = FastAPI(title="HSMIBot Face AI", version="1.0.0", lifespan=lifespan)
     app.state.settings = settings
+
+    @app.websocket("/ws/robots/{robot_id}/vision")
+    async def vision_stream(socket: WebSocket, robot_id: int):
+        await app.state.vision.connect(socket, robot_id)
 
     @app.get("/health", tags=["system"])
     def health() -> dict[str, str]:

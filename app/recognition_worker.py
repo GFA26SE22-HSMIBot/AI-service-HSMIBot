@@ -23,6 +23,7 @@ class RecognitionJob:
     frame: Any
     face: Any
     created_at: float
+    captured_at: Optional[str] = None
 
 
 class RecognitionWorker:

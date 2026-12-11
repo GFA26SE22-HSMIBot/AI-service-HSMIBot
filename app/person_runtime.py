@@ -21,12 +21,13 @@ log = logging.getLogger("hsmibot.person_runtime")
 
 
 class PersonRuntime:
-    def __init__(self, settings: Settings, rgb_buffer):
+    def __init__(self, settings: Settings, rgb_buffer, *, vision=None, dispatch=None):
+        self._dispatch = dispatch
         self.settings = settings
         self._stop = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._send_thread: threading.Thread | None = None
-        self._pending: queue.Queue[tuple[PersonEvent, bytes, int, list[bytes]]] = queue.Queue(maxsize=1)
+        self._pending: queue.Queue[tuple[PersonEvent, bytes, int, list[bytes], dict | None]] = queue.Queue(maxsize=1)
         self._last_sync = 0.0
         self._sync_error: str | None = None
         self._version = -1
@@ -34,7 +35,7 @@ class PersonRuntime:
         self.worker = PersonWorker(detector, rgb_buffer,
                                    ir_url=settings.person_ir_stream_url,
                                    ir_key=settings.person_ir_stream_key or settings.live_stream_key,
-                                   on_event=self._enqueue)
+                                   on_event=self._enqueue, vision=vision)
 
     @property
     def _endpoint(self) -> str:
@@ -119,26 +120,39 @@ class PersonRuntime:
         if not self.worker.accepts_generation(generation):
             return
         try:
-            self._pending.put_nowait((event, jpeg, generation, clip))
+            payload = self._payload(event) if self._dispatch is not None else None
+            if payload is not None:
+                files = {key: (None, value) for key, value in payload.items()}
+                files["image"] = ("person.jpg", jpeg, "image/jpeg")
+                self._dispatch.enqueue(payload["eventKey"], 3, self._endpoint + "/events", files,
+                                       expected="imageStatus")
+            self._pending.put_nowait((event, jpeg, generation, clip, payload))
         except queue.Full:
-            log.warning("Person event send queue full; dropping event for retry on a new episode")
+            log.warning("Person clip preparation queue full" if self._dispatch is not None
+                        else "Person event send queue full; dropping event for retry on a new episode")
+
+    def _payload(self, event: PersonEvent):
+        return {
+            "eventKey": str(uuid.uuid4()),
+            "configVersion": str(self._version),
+            "source": event.source,
+            "confidence": str(event.detection.confidence),
+            "bboxJson": json.dumps(event.detection.bbox),
+            "detectedAt": datetime.now(timezone.utc).isoformat(),
+        }
 
     def _send(self) -> None:
         while not self._stop.is_set():
             try:
-                event, jpeg, generation, clip = self._pending.get(timeout=.2)
+                event, jpeg, generation, clip, payload = self._pending.get(timeout=.2)
             except queue.Empty:
                 continue
             if not self.worker.accepts_generation(generation):
                 continue
-            payload = {
-                "eventKey": str(uuid.uuid4()),
-                "configVersion": str(self._version),
-                "source": event.source,
-                "confidence": str(event.detection.confidence),
-                "bboxJson": json.dumps(event.detection.bbox),
-                "detectedAt": datetime.now(timezone.utc).isoformat(),
-            }
+            if payload is not None:
+                self._enqueue_video(payload, generation, clip)
+                continue
+            payload = self._payload(event)
             delivered = False
             for attempt in range(3):
                 if not self.worker.accepts_generation(generation) or self._stop.is_set():
@@ -181,3 +195,18 @@ class PersonRuntime:
                                 self._stop.wait(1)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Person video evidence upload failed: %s", type(exc).__name__)
+
+
+    def _enqueue_video(self, payload, generation, clip):
+        if len(clip) < 2:
+            return
+        try:
+            mp4 = encode_mp4_from_jpegs(clip, fps=5)
+            if mp4 and self.worker.accepts_generation(generation):
+                event_key = payload["eventKey"]
+                self._dispatch.enqueue(event_key + ":video", 4, self._endpoint + "/events/" + event_key + "/video", {
+                    "configVersion": (None, payload["configVersion"]),
+                    "video": ("person.mp4", mp4, "video/mp4"),
+                }, expected="uploadStatus", dependency=event_key)
+        except Exception:
+            log.exception("Could not prepare person video")
