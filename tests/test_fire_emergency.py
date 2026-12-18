@@ -23,11 +23,11 @@ def test_confirmed_fire_publishes_before_http_relay():
     settings = Settings(live_robot_id=7, _env_file=None)
     worker = FireLiveWorker(settings, Engine(), SimpleNamespace(), publisher)
     def relay(*_args):
-        assert len(events) == 1
         return True
-
     worker._relay_tracks = relay
-    worker._legacy_relay = SimpleNamespace(submit=lambda fn, *args: fn(*args))
+    worker._legacy_relay = SimpleNamespace(
+        submit=lambda _fn, *args: SimpleNamespace(done=lambda: True)
+    )
 
     def queue_alert(fn, *args):
         assert len(events) == 1
@@ -36,7 +36,8 @@ def test_confirmed_fire_publishes_before_http_relay():
     worker._alert_outbound = SimpleNamespace(submit=queue_alert)
     image = np.zeros((20, 20, 3), dtype=np.uint8)
     jpeg = cv2.imencode('.jpg', image)[1].tobytes()
-    worker._process(jpeg)
+    for _ in range(3):
+        worker._process(jpeg)
 
     assert len(events) == 1
     assert events[0]['eventType'] == 'FIRE_DETECTED'

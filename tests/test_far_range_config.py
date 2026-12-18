@@ -16,15 +16,15 @@ def test_production_face_fire_defaults():
     assert s.live_fire_input_size == 640
     assert s.live_fire_model_filename == "fire_smoke_yolov8n.onnx"
     assert s.fire_confidence_threshold == 0.35  # REST unchanged
-    assert s.live_fire_confidence_threshold == 0.1
-    assert s.effective_live_fire_confidence == 0.1
+    assert s.live_fire_confidence_threshold == 0.45
+    assert s.effective_live_fire_confidence == 0.45
     assert s.live_report_unverified is False
     assert s.live_known_min_similarity == 0.45
     assert s.live_known_min_margin == 0.08
     assert s.live_sample_fps == 1.0
     assert s.live_fire_fps == 1.0
     assert s.live_fire_confirm_hits == 3
-    assert s.live_fire_fire_confirm_hits == 1
+    assert s.live_fire_fire_confirm_hits == 3
     assert s.live_fire_jpeg_first is True
     assert s.live_fire_async_mp4 is True
     assert s.live_fire_confirm_window_frames == 5

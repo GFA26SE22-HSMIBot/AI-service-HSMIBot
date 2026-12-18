@@ -45,14 +45,24 @@ def test_native_refuses_fixed_model_without_320_fallback():
         eng._preprocess_native(frame)
 
 
-def test_fire_confirms_on_first_valid_frame():
+def test_fire_requires_three_hits_inside_window():
     tracker = EpisodeTracker(
-        fire_confirm_hits=1, window_frames=5, window_sec=5.0, cluster_iou=0.3,
+        fire_confirm_hits=3, window_frames=5, window_sec=5.0, cluster_iou=0.3,
     )
     det = FireDetection("fire", 1, 0.7, (100, 100, 200, 200))
     jpeg = b"\xff\xd8\xff\xd9"
     lifecycle, ep, sample, drop = tracker.update(
         [det], frame_id="0001", jpeg=jpeg, captured_at="t", now=1.0,
+    )
+    assert drop == "confirm_window=1/3"
+    assert sample is None
+    lifecycle, ep, sample, drop = tracker.update(
+        [det], frame_id="0002", jpeg=jpeg, captured_at="t", now=1.5,
+    )
+    assert drop == "confirm_window=2/3"
+    assert sample is None
+    lifecycle, ep, sample, drop = tracker.update(
+        [det], frame_id="0003", jpeg=jpeg, captured_at="t", now=2.0,
     )
     assert drop == "none"
     assert sample is not None

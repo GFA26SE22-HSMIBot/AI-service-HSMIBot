@@ -105,12 +105,12 @@ class Settings(BaseSettings):
     live_fire_input_size: int = 640
     # Empty = reuse fire_model_filename.
     live_fire_model_filename: str = "fire_smoke_yolov8n.onnx"
-    # 0 = reuse fire_confidence_threshold (REST). Live production uses 0.1 explicitly.
-    live_fire_confidence_threshold: float = 0.1
+    # 0 = reuse fire_confidence_threshold (REST). Live production uses 0.45 to reduce lamp false positives.
+    live_fire_confidence_threshold: float = 0.45
     # Legacy shared confirm (fallback when fire_confirm_hits unset).
     live_fire_confirm_hits: int = 3
-    # FIRE alerts on first valid frame by default.
-    live_fire_fire_confirm_hits: int = 1
+    # FIRE alerts require repeated hits inside the sliding window.
+    live_fire_fire_confirm_hits: int = 3
     live_fire_confirm_window_frames: int = 5
     live_fire_confirm_window_sec: float = 5.0
     # Episode spam guard (same episode only). New spatial/time episode is never blocked.

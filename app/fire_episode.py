@@ -1,6 +1,6 @@
 """Sliding-window confirm + spatial episode lifecycle for live fire.
 
-FIRE can confirm on the first valid frame (fire_confirm_hits=1).
+FIRE requires repeated valid frames (fire_confirm_hits=3 by default).
 Non-fire labels (legacy smoke) are ignored — vision product is fire-only.
 EpisodeTracker still owns episode id, cooldown/re-ingest interval, and RESOLVED
 (= camera observation ended — not “fire extinguished”).
@@ -77,7 +77,7 @@ class EpisodeTracker:
         **_legacy: object,
     ) -> None:
         fallback = max(1, int(confirm_hits))
-        self.fire_confirm_hits = max(1, int(fire_confirm_hits if fire_confirm_hits is not None else 1))
+        self.fire_confirm_hits = max(1, int(fire_confirm_hits if fire_confirm_hits is not None else 3))
         self.confirm_hits = fallback  # legacy alias
         self.window_frames = max(self.fire_confirm_hits, int(window_frames))
         self.window_sec = max(0.5, float(window_sec))
