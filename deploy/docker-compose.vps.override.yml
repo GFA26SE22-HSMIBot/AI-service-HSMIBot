@@ -36,11 +36,12 @@ services:
       LIVE_FIRE_CONFIDENCE_THRESHOLD: "0.45"
       LIVE_FIRE_CONFIRM_HITS: "3"
       LIVE_FIRE_FIRE_CONFIRM_HITS: "3"
+      LIVE_FIRE_SENSOR_CONFIRM_HITS: "3"
       LIVE_FIRE_CONFIRM_WINDOW_FRAMES: "5"
       LIVE_FIRE_CONFIRM_WINDOW_SEC: "5"
       LIVE_FIRE_ALERT_LABELS: "fire"
       LIVE_FIRE_JPEG_FIRST: "true"
-      LIVE_FIRE_ASYNC_MP4: "true"
+      LIVE_FIRE_ASYNC_MP4: "false"
       # Production stays letterbox until native bench passes (see staging override).
       LIVE_FIRE_INPUT_MODE: "letterbox"
       LIVE_FIRE_NATIVE_PIPELINE: "false"
